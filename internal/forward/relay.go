@@ -151,6 +151,7 @@ func (ar *activeRelayRule) stop() {
 type RelayEngine struct {
 	mu               sync.Mutex
 	rules            map[string]*activeRelayRule
+	pendingDeltas    []protocol.ForwardTrafficDelta
 	ProbeTransparent func() (bool, error)
 }
 
@@ -180,6 +181,18 @@ func (e *RelayEngine) Sync(ctx context.Context, rules []protocol.ForwardRule) er
 
 	for _, ar := range old {
 		ar.stop()
+	}
+	var drained []protocol.ForwardTrafficDelta
+	for _, ar := range old {
+		if d, ok := ar.snapshotDeltaAndReset(); ok && (d.UpBytes > 0 || d.DownBytes > 0 || len(d.ClientIPs) > 0) {
+			d.ActiveConns = 0
+			drained = append(drained, d)
+		}
+	}
+	if len(drained) > 0 {
+		e.mu.Lock()
+		e.pendingDeltas = append(e.pendingDeltas, drained...)
+		e.mu.Unlock()
 	}
 
 	for _, r := range rules {
@@ -526,13 +539,17 @@ func (ar *activeRelayRule) serveUDP(pc *net.UDPConn, targetPort int) {
 // observed since the last call, preventing double-counting across stats windows.
 func (e *RelayEngine) DeltaAndReset() []protocol.ForwardTrafficDelta {
 	e.mu.Lock()
+	var out []protocol.ForwardTrafficDelta
+	if len(e.pendingDeltas) > 0 {
+		out = e.pendingDeltas
+		e.pendingDeltas = nil
+	}
 	rules := make([]*activeRelayRule, 0, len(e.rules))
 	for _, ar := range e.rules {
 		rules = append(rules, ar)
 	}
 	e.mu.Unlock()
 
-	var out []protocol.ForwardTrafficDelta
 	for _, ar := range rules {
 		if d, ok := ar.snapshotDeltaAndReset(); ok {
 			out = append(out, d)

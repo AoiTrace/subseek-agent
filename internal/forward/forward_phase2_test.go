@@ -427,3 +427,67 @@ func TestValidateRuleTargetHostSecurityAndIPv6(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayEnginePreservesDeltasAcrossResync(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	eng := NewRelayEngine()
+	defer eng.Close()
+	p1 := freeTCPPort(t)
+	p2 := freeTCPPort(t)
+	tPort := ln.Addr().(*net.TCPAddr).Port
+
+	r1 := protocol.ForwardRule{
+		ID: "r1", ChainID: "c1", Protocol: "tcp", ListenAddr: "127.0.0.1",
+		ListenPort: p1, TargetHost: "127.0.0.1", TargetPort: tPort, Enabled: true,
+	}
+	if err := eng.Sync(context.Background(), []protocol.ForwardRule{r1}); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("delta-must-survive-resync")
+	_, _ = conn.Write(payload)
+	buf := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+
+	// Re-sync adding a second rule before DeltaAndReset is called.
+	r2 := protocol.ForwardRule{
+		ID: "r2", ChainID: "c2", Protocol: "tcp", ListenAddr: "127.0.0.1",
+		ListenPort: p2, TargetHost: "127.0.0.1", TargetPort: tPort, Enabled: true,
+	}
+	if err := eng.Sync(context.Background(), []protocol.ForwardRule{r1, r2}); err != nil {
+		t.Fatal(err)
+	}
+	deltas := eng.DeltaAndReset()
+	var found bool
+	for _, d := range deltas {
+		if d.RuleID == "r1" && d.UpBytes >= int64(len(payload)) && d.DownBytes >= int64(len(payload)) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected r1 traffic delta preserved across resync, got %+v", deltas)
+	}
+}
