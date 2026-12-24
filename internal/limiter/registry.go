@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,16 +12,35 @@ import (
 	"github.com/AoiTrace/subseek-agent/internal/protocol"
 )
 
+// SplitCompositeEmail splits a composite "<inboundTag>::<baseEmail>" identifier.
+// When "::" is absent or appears at index 0, it returns ("", strings.TrimSpace(raw)).
+func SplitCompositeEmail(raw string) (inboundTag, baseEmail string) {
+	if idx := strings.Index(raw, "::"); idx > 0 {
+		return strings.TrimSpace(raw[:idx]), strings.TrimSpace(raw[idx+2:])
+	}
+	return "", strings.TrimSpace(raw)
+}
+
+func resolveEmailAndTag(rawEmail, explicitTag string) (inboundTag, baseEmail string) {
+	tagFromEmail, baseEmail := SplitCompositeEmail(rawEmail)
+	tag := strings.TrimSpace(explicitTag)
+	if tag == "" {
+		tag = tagFromEmail
+	}
+	return tag, baseEmail
+}
+
 var (
 	ErrDeviceLimitExceeded   = errors.New("user device/connection limit exceeded")
 	ErrOnlineIPLimitExceeded = errors.New("user online IP limit exceeded")
 )
 
 type connEntry struct {
-	id      uint64
-	ip      string
-	closeFn func()
-	kicked  bool
+	id         uint64
+	ip         string
+	inboundTag string
+	closeFn    func()
+	kicked     bool
 }
 
 type ipEntry struct {
@@ -30,21 +50,15 @@ type ipEntry struct {
 	conns     map[uint64]*connEntry
 }
 
-type userState struct {
-	email  string
-	bucket *TokenBucket
+// inboundFlow tracks byte deltas and 1-second tumbling-window peak BPS for a
+// single (baseEmail, inboundTag) stream while sharing the parent userState's
+// TokenBucket, DeviceLimit, and OnlineIPLimit.
+type inboundFlow struct {
+	tag string
 
-	mu          sync.Mutex
-	policy      UserPolicy
-	activeConns int64
-	nextConnID  uint64
-	onlineIPs   map[string]*ipEntry
-
-	// Atomic traffic counters for the current reporting window.
 	upDelta   atomic.Int64
 	downDelta atomic.Int64
 
-	// Peak BPS tracked over 1-second tumbling windows (guarded by rateMu).
 	rateMu      sync.Mutex
 	winSec      int64
 	winUp       int64
@@ -53,13 +67,84 @@ type userState struct {
 	peakDownBPS int64
 }
 
+func (f *inboundFlow) recordUp(n int64, now time.Time) {
+	if n <= 0 {
+		return
+	}
+	f.upDelta.Add(n)
+	f.rateMu.Lock()
+	sec := now.Unix()
+	if sec != f.winSec {
+		f.winSec = sec
+		f.winUp = 0
+		f.winDown = 0
+	}
+	f.winUp += n
+	if f.winUp > f.peakUpBPS {
+		f.peakUpBPS = f.winUp
+	}
+	f.rateMu.Unlock()
+}
+
+func (f *inboundFlow) recordDown(n int64, now time.Time) {
+	if n <= 0 {
+		return
+	}
+	f.downDelta.Add(n)
+	f.rateMu.Lock()
+	sec := now.Unix()
+	if sec != f.winSec {
+		f.winSec = sec
+		f.winUp = 0
+		f.winDown = 0
+	}
+	f.winDown += n
+	if f.winDown > f.peakDownBPS {
+		f.peakDownBPS = f.winDown
+	}
+	f.rateMu.Unlock()
+}
+
+type userState struct {
+	email  string
+	bucket *TokenBucket
+
+	mu           sync.Mutex
+	policy       UserPolicy
+	activeConns  int64
+	inboundConns map[string]int64
+	nextConnID   uint64
+	onlineIPs    map[string]*ipEntry
+
+	flowsMu sync.RWMutex
+	flows   map[string]*inboundFlow
+}
+
 func newUserState(email string, nowFn func() time.Time) *userState {
 	return &userState{
-		email:     email,
-		bucket:    NewTokenBucketWithClock(0, nowFn),
-		onlineIPs: make(map[string]*ipEntry),
-		policy:    UserPolicy{Email: email, IPExceedAction: IPExceedReject},
+		email:        email,
+		bucket:       NewTokenBucketWithClock(0, nowFn),
+		inboundConns: make(map[string]int64),
+		onlineIPs:    make(map[string]*ipEntry),
+		flows:        make(map[string]*inboundFlow),
+		policy:       UserPolicy{Email: email, IPExceedAction: IPExceedReject},
 	}
+}
+
+func (u *userState) getOrCreateFlow(inboundTag string) *inboundFlow {
+	u.flowsMu.RLock()
+	f := u.flows[inboundTag]
+	u.flowsMu.RUnlock()
+	if f != nil {
+		return f
+	}
+	u.flowsMu.Lock()
+	defer u.flowsMu.Unlock()
+	if f = u.flows[inboundTag]; f == nil {
+		f = &inboundFlow{tag: inboundTag}
+		u.flows[inboundTag] = f
+	}
+	return f
 }
 
 func (u *userState) effectiveRate(now time.Time) int64 {
@@ -70,42 +155,26 @@ func (u *userState) effectiveRate(now time.Time) int64 {
 	return rate
 }
 
-func (u *userState) recordUp(n int64, now time.Time) {
+func (u *userState) recordUp(inboundTag string, n int64, now time.Time) {
 	if n <= 0 {
 		return
 	}
-	u.upDelta.Add(n)
-	u.rateMu.Lock()
-	sec := now.Unix()
-	if sec != u.winSec {
-		u.winSec = sec
-		u.winUp = 0
-		u.winDown = 0
-	}
-	u.winUp += n
-	if u.winUp > u.peakUpBPS {
-		u.peakUpBPS = u.winUp
-	}
-	u.rateMu.Unlock()
+	u.getOrCreateFlow(inboundTag).recordUp(n, now)
 }
 
-func (u *userState) recordDown(n int64, now time.Time) {
+func (u *userState) recordDown(inboundTag string, n int64, now time.Time) {
 	if n <= 0 {
 		return
 	}
-	u.downDelta.Add(n)
-	u.rateMu.Lock()
-	sec := now.Unix()
-	if sec != u.winSec {
-		u.winSec = sec
-		u.winUp = 0
-		u.winDown = 0
+	u.getOrCreateFlow(inboundTag).recordDown(n, now)
+}
+
+func (u *userState) decInboundConnLocked(inboundTag string) {
+	if c := u.inboundConns[inboundTag]; c <= 1 {
+		delete(u.inboundConns, inboundTag)
+	} else {
+		u.inboundConns[inboundTag] = c - 1
 	}
-	u.winDown += n
-	if u.winDown > u.peakDownBPS {
-		u.peakDownBPS = u.winDown
-	}
-	u.rateMu.Unlock()
 }
 
 // ConnLease represents an admitted user connection; Release must be called on exit.
@@ -131,6 +200,7 @@ func (l *ConnLease) Release() {
 		if u.activeConns > 0 {
 			u.activeConns--
 		}
+		u.decInboundConnLocked(l.entry.inboundTag)
 		if l.entry.ip != "" {
 			if ie, ok := u.onlineIPs[l.entry.ip]; ok {
 				delete(ie.conns, l.entry.id)
@@ -209,7 +279,8 @@ func (r *Registry) ApplyPolicies(replaceAll bool, policies []protocol.UserRateLi
 		applied++
 	}
 
-	for _, email := range remove {
+	for _, rawEmail := range remove {
+		_, email := SplitCompositeEmail(rawEmail)
 		u := r.getUser(email)
 		if u == nil {
 			continue
@@ -254,10 +325,11 @@ func (r *Registry) RefreshExpired(now time.Time) {
 
 // EffectiveSpeedBPS returns the current effective speed cap for email (0 = unlimited).
 func (r *Registry) EffectiveSpeedBPS(email string) int64 {
-	if email == "" {
+	_, baseEmail := SplitCompositeEmail(email)
+	if baseEmail == "" {
 		return 0
 	}
-	u := r.getUser(email)
+	u := r.getUser(baseEmail)
 	if u == nil {
 		return 0
 	}
@@ -269,38 +341,61 @@ func (r *Registry) ShouldLimit(email string) bool {
 	return r.EffectiveSpeedBPS(email) > 0
 }
 
-// GetBucket returns the user's dynamic TokenBucket (creating user state if needed).
+// GetBucket returns the user's shared dynamic TokenBucket (creating user state if needed).
 func (r *Registry) GetBucket(email string) *TokenBucket {
-	u := r.getOrCreateUser(email)
+	_, baseEmail := SplitCompositeEmail(email)
+	u := r.getOrCreateUser(baseEmail)
 	u.effectiveRate(r.nowFn())
 	return u.bucket
 }
 
-// AddUp records uplink bytes for email and updates peak uplink BPS.
+// AddUp records uplink bytes for email (supports composite "<inboundTag>::<email>")
+// and updates per-inbound peak uplink BPS.
 func (r *Registry) AddUp(email string, n int64) {
-	if email == "" || n <= 0 {
-		return
-	}
-	r.getOrCreateUser(email).recordUp(n, r.nowFn())
+	r.AddUpForInbound(email, "", n)
 }
 
-// AddDown records downlink bytes for email and updates peak downlink BPS.
+// AddUpForInbound records uplink bytes for (baseEmail, resolvedInboundTag).
+func (r *Registry) AddUpForInbound(email, inboundTag string, n int64) {
+	tag, baseEmail := resolveEmailAndTag(email, inboundTag)
+	if baseEmail == "" || n <= 0 {
+		return
+	}
+	r.getOrCreateUser(baseEmail).recordUp(tag, n, r.nowFn())
+}
+
+// AddDown records downlink bytes for email (supports composite "<inboundTag>::<email>")
+// and updates per-inbound peak downlink BPS.
 func (r *Registry) AddDown(email string, n int64) {
-	if email == "" || n <= 0 {
-		return
-	}
-	r.getOrCreateUser(email).recordDown(n, r.nowFn())
+	r.AddDownForInbound(email, "", n)
 }
 
-// AcquireConn enforces device_limit and online_ip_limit for a new user connection.
+// AddDownForInbound records downlink bytes for (baseEmail, resolvedInboundTag).
+func (r *Registry) AddDownForInbound(email, inboundTag string, n int64) {
+	tag, baseEmail := resolveEmailAndTag(email, inboundTag)
+	if baseEmail == "" || n <= 0 {
+		return
+	}
+	r.getOrCreateUser(baseEmail).recordDown(tag, n, r.nowFn())
+}
+
+// AcquireConn enforces device_limit and online_ip_limit across all inbounds for a user.
+// Composite "<inboundTag>::<email>" identifiers are decoded automatically.
+func (r *Registry) AcquireConn(email, clientIP string, closeFn func()) (*ConnLease, error) {
+	return r.AcquireConnWithInbound(email, "", clientIP, closeFn)
+}
+
+// AcquireConnWithInbound enforces device_limit and online_ip_limit on baseEmail while
+// tracking active connection ownership under the resolved inboundTag.
 // On ip_exceed_action == "kick_oldest", all active connections belonging to the oldest
 // online IP are evicted and their closeFn callbacks are invoked outside the lock.
-func (r *Registry) AcquireConn(email, clientIP string, closeFn func()) (*ConnLease, error) {
-	if email == "" {
+func (r *Registry) AcquireConnWithInbound(email, inboundTag, clientIP string, closeFn func()) (*ConnLease, error) {
+	tag, baseEmail := resolveEmailAndTag(email, inboundTag)
+	if baseEmail == "" {
 		return nil, nil
 	}
 	ip := normalizeIP(clientIP)
-	u := r.getOrCreateUser(email)
+	u := r.getOrCreateUser(baseEmail)
 	now := r.nowFn()
 
 	var toKick []func()
@@ -329,6 +424,7 @@ func (r *Registry) AcquireConn(email, clientIP string, closeFn func()) (*ConnLea
 						if u.activeConns > 0 {
 							u.activeConns--
 						}
+						u.decInboundConnLocked(ce.inboundTag)
 						if ce.closeFn != nil {
 							toKick = append(toKick, ce.closeFn)
 						}
@@ -340,7 +436,7 @@ func (r *Registry) AcquireConn(email, clientIP string, closeFn func()) (*ConnLea
 
 	if pol.DeviceLimit > 0 && int(u.activeConns) >= pol.DeviceLimit {
 		u.mu.Unlock()
-		// Still kick oldest if we evicted it? Actually device limit applies after eviction.
+		// Still invoke closeFn for any connections evicted above.
 		for _, fn := range toKick {
 			fn()
 		}
@@ -349,11 +445,13 @@ func (r *Registry) AcquireConn(email, clientIP string, closeFn func()) (*ConnLea
 
 	u.nextConnID++
 	ce := &connEntry{
-		id:      u.nextConnID,
-		ip:      ip,
-		closeFn: closeFn,
+		id:         u.nextConnID,
+		ip:         ip,
+		inboundTag: tag,
+		closeFn:    closeFn,
 	}
 	u.activeConns++
+	u.inboundConns[tag]++
 	if ip != "" {
 		ie, ok := u.onlineIPs[ip]
 		if !ok {
@@ -378,20 +476,23 @@ func (r *Registry) AcquireConn(email, clientIP string, closeFn func()) (*ConnLea
 }
 
 // WrapVisionConn implements xray/proxy.VisionLimiterFunc.
+// Composite "<inboundTag>::<baseEmail>" identifiers are split so the user's shared
+// TokenBucket enforces limits while bytes & peaks are attributed to inboundTag.
 // ZERO-OVERHEAD FAST PATH: returns nil when the user has no active speed limit so
 // XTLS-RPRX-VISION keeps native Linux splice zero-copy passthrough.
-func (r *Registry) WrapVisionConn(email string, rawConn net.Conn) net.Conn {
-	if email == "" || rawConn == nil {
+func (r *Registry) WrapVisionConn(rawEmail string, rawConn net.Conn) net.Conn {
+	tag, baseEmail := SplitCompositeEmail(rawEmail)
+	if baseEmail == "" || rawConn == nil {
 		return nil
 	}
-	u := r.getUser(email)
+	u := r.getUser(baseEmail)
 	if u == nil {
 		return nil
 	}
 	if u.effectiveRate(r.nowFn()) <= 0 {
 		return nil
 	}
-	return NewRateConn(rawConn, u, r.nowFn)
+	return NewRateConnForInbound(rawConn, u, tag, r.nowFn)
 }
 
 // TotalActiveConns returns total active connections across all users.
@@ -430,8 +531,9 @@ func (r *Registry) OnlineUsersCount() int {
 	return count
 }
 
-// SnapshotAndReset collects per-user byte deltas, peaks, active connection counts,
-// and online IP lists, resetting interval delta/peak counters for the next window.
+// SnapshotAndReset collects per-(user, inbound_tag) byte deltas, peaks, active
+// connection counts, and online IP lists, resetting interval delta/peak counters
+// for the next window. Entries are stably sorted by (Email, InboundTag).
 func (r *Registry) SnapshotAndReset(now time.Time) []protocol.UserTrafficDelta {
 	r.mu.RLock()
 	list := make([]*userState, 0, len(r.users))
@@ -444,63 +546,148 @@ func (r *Registry) SnapshotAndReset(now time.Time) []protocol.UserTrafficDelta {
 	for _, u := range list {
 		u.effectiveRate(now)
 
-		up := u.upDelta.Swap(0)
-		down := u.downDelta.Swap(0)
+		// Snapshot flow pointers without nesting u.mu and u.flowsMu.
+		u.flowsMu.RLock()
+		flowList := make([]*inboundFlow, 0, len(u.flows))
+		for _, f := range u.flows {
+			flowList = append(flowList, f)
+		}
+		u.flowsMu.RUnlock()
 
-		u.rateMu.Lock()
-		peakUp := u.peakUpBPS
-		peakDown := u.peakDownBPS
-		u.peakUpBPS = 0
-		u.peakDownBPS = 0
-		u.winUp = 0
-		u.winDown = 0
-		u.winSec = now.Unix()
-		u.rateMu.Unlock()
+		type flowCounters struct {
+			up       int64
+			down     int64
+			peakUp   int64
+			peakDown int64
+		}
+		counters := make(map[string]flowCounters, len(flowList))
+		tagSet := make(map[string]struct{}, len(flowList))
+		for _, f := range flowList {
+			up := f.upDelta.Swap(0)
+			down := f.downDelta.Swap(0)
 
+			f.rateMu.Lock()
+			peakUp := f.peakUpBPS
+			peakDown := f.peakDownBPS
+			f.peakUpBPS = 0
+			f.peakDownBPS = 0
+			f.winUp = 0
+			f.winDown = 0
+			f.winSec = now.Unix()
+			f.rateMu.Unlock()
+
+			if up != 0 || down != 0 || peakUp != 0 || peakDown != 0 {
+				counters[f.tag] = flowCounters{
+					up:       up,
+					down:     down,
+					peakUp:   peakUp,
+					peakDown: peakDown,
+				}
+				tagSet[f.tag] = struct{}{}
+			}
+		}
+
+		// Collect active connection counts and online IPs per inboundTag.
 		u.mu.Lock()
-		active := u.activeConns
-		var ipDetails []protocol.OnlineIPInfo
+		totalActive := u.activeConns
+		activeByTag := make(map[string]int64, len(u.inboundConns))
+		for tag, cnt := range u.inboundConns {
+			if cnt > 0 {
+				activeByTag[tag] = cnt
+				tagSet[tag] = struct{}{}
+			}
+		}
+		ipDetailsByTag := make(map[string][]protocol.OnlineIPInfo)
+		var allIPDetails []protocol.OnlineIPInfo
 		if len(u.onlineIPs) > 0 {
-			ipDetails = make([]protocol.OnlineIPInfo, 0, len(u.onlineIPs))
+			allIPDetails = make([]protocol.OnlineIPInfo, 0, len(u.onlineIPs))
 			for _, ie := range u.onlineIPs {
-				ipDetails = append(ipDetails, protocol.OnlineIPInfo{
+				allIPDetails = append(allIPDetails, protocol.OnlineIPInfo{
 					IP:          ie.ip,
 					ConnCount:   len(ie.conns),
 					FirstSeenAt: ie.firstSeen.Unix(),
 				})
+				countsForIP := make(map[string]int)
+				for _, ce := range ie.conns {
+					if !ce.kicked {
+						countsForIP[ce.inboundTag]++
+					}
+				}
+				for tag, cnt := range countsForIP {
+					tagSet[tag] = struct{}{}
+					ipDetailsByTag[tag] = append(ipDetailsByTag[tag], protocol.OnlineIPInfo{
+						IP:          ie.ip,
+						ConnCount:   cnt,
+						FirstSeenAt: ie.firstSeen.Unix(),
+					})
+				}
 			}
 		}
 		u.mu.Unlock()
 
-		sort.Slice(ipDetails, func(i, j int) bool {
-			if ipDetails[i].FirstSeenAt != ipDetails[j].FirstSeenAt {
-				return ipDetails[i].FirstSeenAt < ipDetails[j].FirstSeenAt
+		sortIPDetails := func(details []protocol.OnlineIPInfo) []string {
+			if len(details) == 0 {
+				return nil
 			}
-			return ipDetails[i].IP < ipDetails[j].IP
-		})
-		var ips []string
-		if len(ipDetails) > 0 {
-			ips = make([]string, 0, len(ipDetails))
-			for _, d := range ipDetails {
-				ips = append(ips, d.IP)
+			sort.Slice(details, func(i, j int) bool {
+				if details[i].FirstSeenAt != details[j].FirstSeenAt {
+					return details[i].FirstSeenAt < details[j].FirstSeenAt
+				}
+				return details[i].IP < details[j].IP
+			})
+			ips := make([]string, len(details))
+			for i, d := range details {
+				ips[i] = d.IP
 			}
+			return ips
 		}
 
-		if up == 0 && down == 0 && active == 0 && len(ips) == 0 {
+		if len(tagSet) == 0 {
+			if totalActive > 0 || len(allIPDetails) > 0 {
+				ips := sortIPDetails(allIPDetails)
+				out = append(out, protocol.UserTrafficDelta{
+					Email:           u.email,
+					ActiveConns:     int(totalActive),
+					OnlineIPs:       ips,
+					OnlineIPDetails: allIPDetails,
+				})
+			}
 			continue
 		}
-		out = append(out, protocol.UserTrafficDelta{
-			Email:           u.email,
-			UpBytes:         up,
-			DownBytes:       down,
-			PeakUpBPS:       peakUp,
-			PeakDownBPS:     peakDown,
-			ActiveConns:     int(active),
-			OnlineIPs:       ips,
-			OnlineIPDetails: ipDetails,
-		})
+
+		tags := make([]string, 0, len(tagSet))
+		for tag := range tagSet {
+			tags = append(tags, tag)
+		}
+		sort.Strings(tags)
+
+		for _, tag := range tags {
+			fc := counters[tag]
+			active := activeByTag[tag]
+			details := ipDetailsByTag[tag]
+			ips := sortIPDetails(details)
+			if fc.up == 0 && fc.down == 0 && active == 0 && len(ips) == 0 {
+				continue
+			}
+			out = append(out, protocol.UserTrafficDelta{
+				Email:           u.email,
+				InboundTag:      tag,
+				UpBytes:         fc.up,
+				DownBytes:       fc.down,
+				PeakUpBPS:       fc.peakUp,
+				PeakDownBPS:     fc.peakDown,
+				ActiveConns:     int(active),
+				OnlineIPs:       ips,
+				OnlineIPDetails: details,
+			})
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Email != out[j].Email {
+			return out[i].Email < out[j].Email
+		}
+		return out[i].InboundTag < out[j].InboundTag
+	})
 	return out
 }
 

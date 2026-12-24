@@ -51,6 +51,7 @@ const (
 	TypeForwardHopProbeRes   = "forward.hop_probe_result"
 	TypeForwardIperf3Result  = "forward.iperf3_result"
 	TypeProbeNetcheckResult  = "probe.netcheck_result"
+	TypeAgentLogsResult      = "agent.logs_result"
 
 	TypeAgentRegisterAck = "agent.register_ack"
 	TypeXrayModeSwitch   = "xray.mode.switch"
@@ -65,6 +66,7 @@ const (
 	TypeForwardHopProbe  = "forward.hop_probe"
 	TypeForwardIperf3    = "forward.iperf3"
 	TypeProbeNetcheck    = "probe.netcheck"
+	TypeAgentLogs        = "agent.logs"
 )
 
 // FlexInt64 decodes either a JSON integer (e.g. 42) or numeric string (e.g. "42").
@@ -260,9 +262,10 @@ type OnlineIPInfo struct {
 	FirstSeenAt int64  `json:"first_seen_at"`
 }
 
-// UserTrafficDelta holds per-user traffic increments, peaks, and online IPs ([]string).
+// UserTrafficDelta holds per-(user, inbound_tag) traffic increments, peaks, and online IPs ([]string).
 type UserTrafficDelta struct {
 	Email           string         `json:"email"`
+	InboundTag      string         `json:"inbound_tag,omitempty"`
 	UpBytes         int64          `json:"up_bytes"`
 	DownBytes       int64          `json:"down_bytes"`
 	PeakUpBPS       int64          `json:"peak_up_bps"`
@@ -862,4 +865,27 @@ type ProbeNetcheckResultPayload struct {
 	MediaUnlock  []MediaUnlockResult `json:"media_unlock,omitempty"`
 	GFWChecks    []GFWCheckResult    `json:"gfw_checks,omitempty"`
 	Error        string              `json:"error,omitempty"`
+}
+
+// AgentLogsPayload requests recent agent runtime logs from memory ring buffer or configured log file.
+type AgentLogsPayload struct {
+	Lines int    `json:"lines,omitempty"`
+	Level string `json:"level,omitempty"`
+	Query string `json:"query,omitempty"`
+}
+
+// AgentLogEntry represents a single structured log line emitted by subseek-agent.
+type AgentLogEntry struct {
+	Time   string `json:"time"`
+	Level  string `json:"level"`
+	Source string `json:"source"`
+	Msg    string `json:"msg"`
+}
+
+// AgentLogsResultPayload returns filtered agent runtime log entries.
+type AgentLogsResultPayload struct {
+	OK       bool            `json:"ok"`
+	Lines    []AgentLogEntry `json:"lines"`
+	RawLines []string        `json:"raw_lines,omitempty"`
+	Error    string          `json:"error,omitempty"`
 }

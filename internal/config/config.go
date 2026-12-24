@@ -43,6 +43,7 @@ type Config struct {
 	TLSInsecureSkipVerify bool     `yaml:"tls_insecure_skip_verify" json:"tls_insecure_skip_verify"`
 	StateFile             string   `yaml:"state_file" json:"state_file"`
 	LogLevel              string   `yaml:"log_level" json:"log_level"`
+	LogFile               string   `yaml:"log_file" json:"log_file"`
 }
 
 // DefaultConfig returns sensible production defaults.
@@ -115,6 +116,7 @@ func (c *Config) ApplyEnv() {
 	setStr(&c.XrayConfDir, "SUBSEEK_AGENT_XRAY_CONFDIR")
 	setStr(&c.GeoDataDir, "SUBSEEK_AGENT_GEODATA_DIR")
 	setStr(&c.ForwardEngine, "SUBSEEK_AGENT_FORWARD_ENGINE")
+	setStr(&c.LogFile, "SUBSEEK_AGENT_LOG_FILE")
 	if v := os.Getenv("SUBSEEK_AGENT_BACKUP_URLS"); v != "" {
 		parts := strings.Split(v, ",")
 		out := make([]string, 0, len(parts))

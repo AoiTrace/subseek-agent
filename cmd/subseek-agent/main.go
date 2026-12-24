@@ -4,9 +4,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -43,6 +45,7 @@ type agentRuntime struct {
 	prober     *probe.Prober
 	collector  *probe.Collector
 	opsExec    *ops.Executor
+	logBuf     *ops.LogBuffer
 	client     *control.Client
 }
 
@@ -81,6 +84,7 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 		prober:      prober,
 		collector:   collector,
 		opsExec:     opsExec,
+		logBuf:      ops.NewLogBuffer(ops.DefaultLogBufferCapacity),
 	}
 }
 
@@ -198,6 +202,18 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		}
 		return reply(protocol.TypeProbeNetcheckResult, a.netChecker.Run(ctx, req))
 
+	case protocol.TypeAgentLogs:
+		req, err := protocol.DecodePayload[protocol.AgentLogsPayload](env)
+		if err != nil {
+			return reply(protocol.TypeAgentLogsResult, protocol.AgentLogsResultPayload{OK: false, Lines: []protocol.AgentLogEntry{}, Error: err.Error()})
+		}
+		if a.cfg.LogFile != "" {
+			if res, ferr := ops.ReadLogFileTail(a.cfg.LogFile, req); ferr == nil {
+				return reply(protocol.TypeAgentLogsResult, res)
+			}
+		}
+		return reply(protocol.TypeAgentLogsResult, a.logBuf.Query(req))
+
 	case protocol.TypeOpsExec:
 		req, err := protocol.DecodePayload[protocol.OpsExecPayload](env)
 		if err != nil {
@@ -232,6 +248,7 @@ func (a *agentRuntime) capabilities() []string {
 		"probe",
 		"probe.netcheck",
 		"ops.whitelist",
+		"agent.logs",
 	}
 	if protocol.AllowsXray(a.cfg.Role) {
 		caps = append(caps, "xray.embedded", "xray.external", "xray.switch", "ratelimit.vision", "nginx.deploy")
@@ -251,29 +268,7 @@ func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
 
 	if a.xrayCtrl.Mode() == xray.ModeEmbedded && a.xrayCtrl.Embedded().IsRunning() {
 		traffic, inbTraffic, online := a.xrayCtrl.Embedded().ReadAllStats(true)
-		idx := make(map[string]int, len(userDeltas))
-		for i := range userDeltas {
-			idx[userDeltas[i].Email] = i
-		}
-		for email, td := range traffic {
-			i, ok := idx[email]
-			if !ok {
-				userDeltas = append(userDeltas, protocol.UserTrafficDelta{Email: email, UpBytes: td[0], DownBytes: td[1]})
-				idx[email] = len(userDeltas) - 1
-				continue
-			}
-			if td[0] > userDeltas[i].UpBytes {
-				userDeltas[i].UpBytes = td[0]
-			}
-			if td[1] > userDeltas[i].DownBytes {
-				userDeltas[i].DownBytes = td[1]
-			}
-		}
-		for email, ips := range online {
-			if i, ok := idx[email]; ok && len(userDeltas[i].OnlineIPs) == 0 {
-				userDeltas[i].OnlineIPs = append([]string(nil), ips...)
-			}
-		}
+		userDeltas = mergeStatsUserDeltas(userDeltas, traffic, online)
 		if len(inbTraffic) > 0 {
 			inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(inbTraffic))
 			for tag, td := range inbTraffic {
@@ -311,6 +306,158 @@ func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
 			Tx: metrics.NICDeltaTx,
 		},
 	}
+}
+
+type userInboundKey struct {
+	email      string
+	inboundTag string
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// mergeStatsUserDeltas reconciles Registry.SnapshotAndReset deltas with Xray
+// ReadAllStats counters using (baseEmail, inboundTag) dual-key semantics.
+// Composite "<inboundTag>::<baseEmail>" keys are decoded losslessly; when an Xray
+// stats key has no inbound tag and baseEmail has exactly one known non-empty
+// inbound tag in the current window, it coalesces into that sole stream.
+func mergeStatsUserDeltas(userDeltas []protocol.UserTrafficDelta, traffic map[string][2]int64, online map[string][]string) []protocol.UserTrafficDelta {
+	out := make([]protocol.UserTrafficDelta, 0, len(userDeltas)+len(traffic))
+	idx := make(map[userInboundKey]int, len(userDeltas))
+	knownTags := make(map[string]map[string]struct{})
+	addTag := func(email, tag string) {
+		if email == "" || tag == "" {
+			return
+		}
+		set := knownTags[email]
+		if set == nil {
+			set = make(map[string]struct{})
+			knownTags[email] = set
+		}
+		set[tag] = struct{}{}
+	}
+
+	for _, d := range userDeltas {
+		tag, baseEmail := limiter.SplitCompositeEmail(d.Email)
+		if d.InboundTag != "" {
+			tag = d.InboundTag
+		}
+		d.Email = baseEmail
+		d.InboundTag = tag
+		key := userInboundKey{email: baseEmail, inboundTag: tag}
+		addTag(baseEmail, tag)
+		if i, ok := idx[key]; ok {
+			out[i].UpBytes += d.UpBytes
+			out[i].DownBytes += d.DownBytes
+			if d.PeakUpBPS > out[i].PeakUpBPS {
+				out[i].PeakUpBPS = d.PeakUpBPS
+			}
+			if d.PeakDownBPS > out[i].PeakDownBPS {
+				out[i].PeakDownBPS = d.PeakDownBPS
+			}
+			out[i].ActiveConns += d.ActiveConns
+			out[i].OnlineIPs = mergeUniqueStrings(out[i].OnlineIPs, d.OnlineIPs)
+			continue
+		}
+		idx[key] = len(out)
+		out = append(out, d)
+	}
+
+	for rawKey := range traffic {
+		tag, baseEmail := limiter.SplitCompositeEmail(rawKey)
+		addTag(baseEmail, tag)
+	}
+	for rawKey := range online {
+		tag, baseEmail := limiter.SplitCompositeEmail(rawKey)
+		addTag(baseEmail, tag)
+	}
+
+	resolveKey := func(rawKey string) userInboundKey {
+		tag, baseEmail := limiter.SplitCompositeEmail(rawKey)
+		if tag == "" {
+			if tags := knownTags[baseEmail]; len(tags) == 1 {
+				for onlyTag := range tags {
+					tag = onlyTag
+				}
+			}
+		}
+		return userInboundKey{email: baseEmail, inboundTag: tag}
+	}
+
+	for rawKey, td := range traffic {
+		key := resolveKey(rawKey)
+		if key.email == "" {
+			continue
+		}
+		i, ok := idx[key]
+		if !ok {
+			idx[key] = len(out)
+			out = append(out, protocol.UserTrafficDelta{
+				Email:      key.email,
+				InboundTag: key.inboundTag,
+				UpBytes:    td[0],
+				DownBytes:  td[1],
+			})
+			continue
+		}
+		if td[0] > out[i].UpBytes {
+			out[i].UpBytes = td[0]
+		}
+		if td[1] > out[i].DownBytes {
+			out[i].DownBytes = td[1]
+		}
+	}
+
+	for rawKey, ips := range online {
+		key := resolveKey(rawKey)
+		if key.email == "" || len(ips) == 0 {
+			continue
+		}
+		i, ok := idx[key]
+		if !ok {
+			copied := append([]string(nil), ips...)
+			sort.Strings(copied)
+			idx[key] = len(out)
+			out = append(out, protocol.UserTrafficDelta{
+				Email:      key.email,
+				InboundTag: key.inboundTag,
+				OnlineIPs:  copied,
+			})
+			continue
+		}
+		if len(out[i].OnlineIPs) == 0 {
+			copied := append([]string(nil), ips...)
+			sort.Strings(copied)
+			out[i].OnlineIPs = copied
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Email != out[j].Email {
+			return out[i].Email < out[j].Email
+		}
+		return out[i].InboundTag < out[j].InboundTag
+	})
+	return out
 }
 
 func (a *agentRuntime) close() {
@@ -387,6 +534,10 @@ func run(args []string) error {
 
 	rt := newAgentRuntime(cfg)
 	defer rt.close()
+
+	prevLogOut := log.Writer()
+	log.SetOutput(io.MultiWriter(os.Stderr, rt.logBuf))
+	defer log.SetOutput(prevLogOut)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

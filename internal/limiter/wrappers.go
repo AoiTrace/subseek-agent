@@ -3,6 +3,7 @@ package limiter
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,19 +19,25 @@ type RateWriter struct {
 	ctx      context.Context
 	inner    buf.Writer
 	user     *userState
+	flow     *inboundFlow
 	isUplink bool
 	nowFn    func() time.Time
 }
 
-// NewRateWriter wraps an xray buf.Writer for the given user email and direction.
-func NewRateWriter(ctx context.Context, inner buf.Writer, reg *Registry, email string, isUplink bool) *RateWriter {
+// NewRateWriter wraps an xray buf.Writer for the given (email, inboundTag) and direction.
+// Composite "<inboundTag>::<email>" identifiers are decoded automatically; an explicit
+// non-empty inboundTag takes precedence over the tag embedded in email.
+func NewRateWriter(ctx context.Context, inner buf.Writer, reg *Registry, email, inboundTag string, isUplink bool) *RateWriter {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	tag, baseEmail := resolveEmailAndTag(email, inboundTag)
+	user := reg.getOrCreateUser(baseEmail)
 	return &RateWriter{
 		ctx:      ctx,
 		inner:    inner,
-		user:     reg.getOrCreateUser(email),
+		user:     user,
+		flow:     user.getOrCreateFlow(tag),
 		isUplink: isUplink,
 		nowFn:    reg.nowFn,
 	}
@@ -52,9 +59,9 @@ func (w *RateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			now = w.nowFn()
 		}
 		if w.isUplink {
-			w.user.recordUp(int64(size), now)
+			w.flow.recordUp(int64(size), now)
 		} else {
-			w.user.recordDown(int64(size), now)
+			w.flow.recordDown(int64(size), now)
 		}
 	}
 	return w.inner.WriteMultiBuffer(mb)
@@ -76,19 +83,25 @@ type RateReader struct {
 	ctx      context.Context
 	inner    buf.Reader
 	user     *userState
+	flow     *inboundFlow
 	isUplink bool
 	nowFn    func() time.Time
 }
 
-// NewRateReader wraps an xray buf.Reader for the given user email and direction.
-func NewRateReader(ctx context.Context, inner buf.Reader, reg *Registry, email string, isUplink bool) *RateReader {
+// NewRateReader wraps an xray buf.Reader for the given (email, inboundTag) and direction.
+// Composite "<inboundTag>::<email>" identifiers are decoded automatically; an explicit
+// non-empty inboundTag takes precedence over the tag embedded in email.
+func NewRateReader(ctx context.Context, inner buf.Reader, reg *Registry, email, inboundTag string, isUplink bool) *RateReader {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	tag, baseEmail := resolveEmailAndTag(email, inboundTag)
+	user := reg.getOrCreateUser(baseEmail)
 	return &RateReader{
 		ctx:      ctx,
 		inner:    inner,
-		user:     reg.getOrCreateUser(email),
+		user:     user,
+		flow:     user.getOrCreateFlow(tag),
 		isUplink: isUplink,
 		nowFn:    reg.nowFn,
 	}
@@ -106,9 +119,9 @@ func (r *RateReader) throttle(mb buf.MultiBuffer, err error) (buf.MultiBuffer, e
 			now = r.nowFn()
 		}
 		if r.isUplink {
-			r.user.recordUp(int64(n), now)
+			r.flow.recordUp(int64(n), now)
 		} else {
-			r.user.recordDown(int64(n), now)
+			r.flow.recordDown(int64(n), now)
 		}
 	}
 	return mb, err
@@ -141,6 +154,7 @@ func (r *RateReader) Interrupt() {
 type RateConn struct {
 	net.Conn
 	user   *userState
+	flow   *inboundFlow
 	nowFn  func() time.Time
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -149,6 +163,12 @@ type RateConn struct {
 
 // NewRateConn returns a throttled net.Conn bound to user's dynamic TokenBucket.
 func NewRateConn(conn net.Conn, user *userState, nowFn func() time.Time) *RateConn {
+	return NewRateConnForInbound(conn, user, "", nowFn)
+}
+
+// NewRateConnForInbound returns a throttled net.Conn bound to user's shared TokenBucket
+// while attributing traffic bytes and peaks to inboundTag.
+func NewRateConnForInbound(conn net.Conn, user *userState, inboundTag string, nowFn func() time.Time) *RateConn {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
@@ -156,6 +176,7 @@ func NewRateConn(conn net.Conn, user *userState, nowFn func() time.Time) *RateCo
 	return &RateConn{
 		Conn:   conn,
 		user:   user,
+		flow:   user.getOrCreateFlow(strings.TrimSpace(inboundTag)),
 		nowFn:  nowFn,
 		ctx:    ctx,
 		cancel: cancel,
@@ -176,7 +197,7 @@ func (c *RateConn) Read(p []byte) (int, error) {
 			}
 			now = c.nowFn()
 		}
-		c.user.recordUp(int64(n), now)
+		c.flow.recordUp(int64(n), now)
 	}
 	return n, err
 }
@@ -203,7 +224,7 @@ func (c *RateConn) Write(p []byte) (int, error) {
 		n, err := c.Conn.Write(p[:chunk])
 		if n > 0 {
 			total += n
-			c.user.recordDown(int64(n), now)
+			c.flow.recordDown(int64(n), now)
 		}
 		if err != nil {
 			return total, err

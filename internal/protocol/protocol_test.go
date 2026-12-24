@@ -45,10 +45,10 @@ func TestMasterWireFormatRoundTrip(t *testing.T) {
 		}
 	}
 
-	// 4. stats.report schema (online_ips is []string, inbound_deltas, nic_delta).
+	// 4. stats.report schema (online_ips is []string, inbound_tag, inbound_deltas, nic_delta).
 	stBytes, _ := json.Marshal(StatsReportPayload{
 		WindowStart: 100, WindowEnd: 115,
-		UserDeltas:    []UserTrafficDelta{{Email: "u1", UpBytes: 1, DownBytes: 2, PeakUpBPS: 3, PeakDownBPS: 4, ActiveConns: 1, OnlineIPs: []string{"1.2.3.4"}}},
+		UserDeltas:    []UserTrafficDelta{{Email: "u1", InboundTag: "vless-1x", UpBytes: 1, DownBytes: 2, PeakUpBPS: 3, PeakDownBPS: 4, ActiveConns: 1, OnlineIPs: []string{"1.2.3.4"}}},
 		InboundDeltas: []InboundTrafficDelta{{Tag: "vless-in", UpBytes: 10, DownBytes: 20}},
 		NICDelta:      NICDelta{Rx: 100, Tx: 200},
 	})
@@ -57,11 +57,34 @@ func TestMasterWireFormatRoundTrip(t *testing.T) {
 	if _, ok := stMap["user_deltas"]; !ok {
 		t.Fatalf("stats.report missing user_deltas: %s", stBytes)
 	}
+	udList, _ := stMap["user_deltas"].([]any)
+	if len(udList) != 1 {
+		t.Fatalf("expected 1 user_delta: %s", stBytes)
+	}
+	if ud0, _ := udList[0].(map[string]any); ud0["inbound_tag"] != "vless-1x" {
+		t.Fatalf("expected inbound_tag=vless-1x in user_deltas: %s", stBytes)
+	}
 	if _, ok := stMap["inbound_deltas"]; !ok {
 		t.Fatalf("stats.report missing inbound_deltas: %s", stBytes)
 	}
 	if _, ok := stMap["nic_delta"]; !ok {
 		t.Fatalf("stats.report missing nic_delta: %s", stBytes)
+	}
+
+	// 4b. agent.logs / agent.logs_result schema.
+	logReqBytes, _ := json.Marshal(AgentLogsPayload{Lines: 50, Level: "ERROR", Query: "dial"})
+	var logReq AgentLogsPayload
+	if err := json.Unmarshal(logReqBytes, &logReq); err != nil || logReq.Lines != 50 || logReq.Level != "ERROR" || logReq.Query != "dial" {
+		t.Fatalf("unexpected agent.logs payload round-trip: %+v err=%v", logReq, err)
+	}
+	logResBytes, _ := json.Marshal(AgentLogsResultPayload{
+		OK:       true,
+		Lines:    []AgentLogEntry{{Time: "2026-12-24T15:00:00Z", Level: "INFO", Source: "agent", Msg: "ok"}},
+		RawLines: []string{"2026-12-24T15:00:00Z [INFO] ok"},
+	})
+	var logRes AgentLogsResultPayload
+	if err := json.Unmarshal(logResBytes, &logRes); err != nil || !logRes.OK || len(logRes.Lines) != 1 || logRes.Lines[0].Source != "agent" {
+		t.Fatalf("unexpected agent.logs_result round-trip: %+v err=%v", logRes, err)
 	}
 
 	// 5. xray.mode.switch (merge_confdir, geodata_urls).

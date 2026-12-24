@@ -24,13 +24,16 @@ type UserPolicy struct {
 }
 
 // PolicyFromProtocol converts a wire policy into normalized form.
+// Composite "<inboundTag>::<email>" identifiers are normalized to baseEmail so
+// rate limits, device limits, and online IP caps are shared across all inbounds.
 func PolicyFromProtocol(p protocol.UserRateLimitPolicy) UserPolicy {
 	action := strings.ToLower(strings.TrimSpace(p.IPExceedAction))
 	if action != IPExceedKickOldest {
 		action = IPExceedReject
 	}
+	_, baseEmail := SplitCompositeEmail(p.Email)
 	return UserPolicy{
-		Email:             strings.TrimSpace(p.Email),
+		Email:             baseEmail,
 		SpeedLimitBPS:     p.SpeedLimitBPS,
 		DeviceLimit:       p.DeviceLimit,
 		OnlineIPLimit:     p.OnlineIPLimit,

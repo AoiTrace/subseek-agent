@@ -214,18 +214,19 @@ func (d *RateLimitDispatcher) Close() error {
 	return d.inner.Close()
 }
 
-func extractUserAndIP(ctx context.Context) (email, sourceIP string) {
+func extractUserInboundAndIP(ctx context.Context) (email, inboundTag, sourceIP string) {
 	inb := session.InboundFromContext(ctx)
 	if inb == nil {
-		return "", ""
+		return "", "", ""
 	}
 	if inb.User != nil {
 		email = inb.User.Email
 	}
+	inboundTag = inb.Tag
 	if inb.Source.Address != nil {
 		sourceIP = inb.Source.Address.String()
 	}
-	return email, sourceIP
+	return email, inboundTag, sourceIP
 }
 
 type linkKiller struct {
@@ -260,13 +261,17 @@ func (k *linkKiller) kill() {
 // Dispatch implements routing.Dispatcher.
 func (d *RateLimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
 	reg := lookupRegistry(d.registryID)
-	email, sourceIP := extractUserAndIP(ctx)
-	if reg == nil || email == "" {
+	rawEmail, inboundTag, sourceIP := extractUserInboundAndIP(ctx)
+	tagFromEmail, baseEmail := limiter.SplitCompositeEmail(rawEmail)
+	if inboundTag == "" {
+		inboundTag = tagFromEmail
+	}
+	if reg == nil || baseEmail == "" {
 		return d.inner.Dispatch(ctx, dest)
 	}
 
 	killer := &linkKiller{}
-	lease, err := reg.AcquireConn(email, sourceIP, killer.kill)
+	lease, err := reg.AcquireConnWithInbound(baseEmail, inboundTag, sourceIP, killer.kill)
 	if err != nil {
 		return nil, err
 	}
@@ -283,25 +288,29 @@ func (d *RateLimitDispatcher) Dispatch(ctx context.Context, dest net.Destination
 	context.AfterFunc(ctx, lease.Release)
 
 	// Always attach lightweight RateWriter/RateReader so already-open long connections
-	// react immediately to mid-stream ratelimit.push updates and track peak BPS.
+	// react immediately to mid-stream ratelimit.push updates and track peak BPS per inbound.
 	// When unlimited, RateWriter/RateReader bypass TokenBucket.WaitN cleanly.
 	// In Dispatch(), returned inboundLink has Writer=uplink, Reader=downlink.
-	link.Writer = limiter.NewRateWriter(ctx, link.Writer, reg, email, true)
-	link.Reader = limiter.NewRateReader(ctx, link.Reader, reg, email, false)
+	link.Writer = limiter.NewRateWriter(ctx, link.Writer, reg, baseEmail, inboundTag, true)
+	link.Reader = limiter.NewRateReader(ctx, link.Reader, reg, baseEmail, inboundTag, false)
 	return link, nil
 }
 
 // DispatchLink implements routing.Dispatcher.
 func (d *RateLimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
 	reg := lookupRegistry(d.registryID)
-	email, sourceIP := extractUserAndIP(ctx)
-	if reg == nil || email == "" {
+	rawEmail, inboundTag, sourceIP := extractUserInboundAndIP(ctx)
+	tagFromEmail, baseEmail := limiter.SplitCompositeEmail(rawEmail)
+	if inboundTag == "" {
+		inboundTag = tagFromEmail
+	}
+	if reg == nil || baseEmail == "" {
 		return d.inner.DispatchLink(ctx, dest, link)
 	}
 
 	killer := &linkKiller{}
 	killer.set(link)
-	lease, err := reg.AcquireConn(email, sourceIP, killer.kill)
+	lease, err := reg.AcquireConnWithInbound(baseEmail, inboundTag, sourceIP, killer.kill)
 	if err != nil {
 		common.Interrupt(link.Reader)
 		_ = common.Close(link.Writer)
@@ -309,11 +318,11 @@ func (d *RateLimitDispatcher) DispatchLink(ctx context.Context, dest net.Destina
 	}
 	defer lease.Release()
 
-	// Always attach lightweight RateReader/RateWriter for hot mid-connection limits and peak BPS.
+	// Always attach lightweight RateReader/RateWriter for hot mid-connection limits and peak BPS per inbound.
 	// In DispatchLink(), outboundLink has Reader=uplink, Writer=downlink (matches xray WrapLink).
 	wrapped := &transport.Link{
-		Reader: limiter.NewRateReader(ctx, link.Reader, reg, email, true),
-		Writer: limiter.NewRateWriter(ctx, link.Writer, reg, email, false),
+		Reader: limiter.NewRateReader(ctx, link.Reader, reg, baseEmail, inboundTag, true),
+		Writer: limiter.NewRateWriter(ctx, link.Writer, reg, baseEmail, inboundTag, false),
 	}
 	return d.inner.DispatchLink(ctx, dest, wrapped)
 }

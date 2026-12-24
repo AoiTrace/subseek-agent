@@ -60,7 +60,7 @@ func TestRateWriterHotMidConnectionLimitAndUnlimitedPeak(t *testing.T) {
 	reg := NewRegistry()
 	dw := &discardBufWriter{}
 	// Connection opens BEFORE any speed limit policy exists!
-	rw := NewRateWriter(context.Background(), dw, reg, "hotuser", true)
+	rw := NewRateWriter(context.Background(), dw, reg, "hotuser", "", true)
 
 	// 1. Unlimited fast path: 64 KB completes near-instantly AND records peak BPS.
 	startFast := time.Now()
@@ -105,7 +105,7 @@ func TestRateWriterAndRateConnThroughput(t *testing.T) {
 		{Email: "u1", SpeedLimitBPS: rate},
 	}, nil)
 	dw := &discardBufWriter{}
-	rw := NewRateWriter(context.Background(), dw, reg, "u1", true)
+	rw := NewRateWriter(context.Background(), dw, reg, "u1", "", true)
 
 	start := time.Now()
 	chunk := make([]byte, 32*1024)
@@ -306,4 +306,227 @@ func TestDeviceLimitAndOnlineIPKickOldestConcurrent(t *testing.T) {
 	}
 	lease2.Release()
 	lease3.Release()
+}
+
+type staticBufReader struct {
+	payload []byte
+	done    bool
+}
+
+func (r *staticBufReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if r.done {
+		return nil, io.EOF
+	}
+	r.done = true
+	b := buf.NewWithSize(int32(len(r.payload)))
+	_, _ = b.Write(r.payload)
+	return buf.MultiBuffer{b}, nil
+}
+
+func TestSplitCompositeEmail(t *testing.T) {
+	cases := []struct {
+		raw       string
+		wantTag   string
+		wantEmail string
+	}{
+		{"vless-1x::alice@example.com", "vless-1x", "alice@example.com"},
+		{"  vmess-2x :: alice@example.com  ", "vmess-2x", "alice@example.com"},
+		{"alice@example.com", "", "alice@example.com"},
+		{"::alice@example.com", "", "::alice@example.com"},
+		{"  alice@example.com  ", "", "alice@example.com"},
+		{"", "", ""},
+	}
+	for _, tc := range cases {
+		gotTag, gotEmail := SplitCompositeEmail(tc.raw)
+		if gotTag != tc.wantTag || gotEmail != tc.wantEmail {
+			t.Fatalf("SplitCompositeEmail(%q) = (%q, %q), want (%q, %q)", tc.raw, gotTag, gotEmail, tc.wantTag, tc.wantEmail)
+		}
+	}
+}
+
+func TestDualKeyInboundAccountingAndSharedLimits(t *testing.T) {
+	now := time.Unix(1700001000, 0)
+	var mu sync.Mutex
+	reg := NewRegistryWithClock(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	})
+
+	// Policy pushed using composite email must still normalize to baseEmail.
+	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
+		{Email: "vless-1x::alice@subseek", DeviceLimit: 2, OnlineIPLimit: 2, IPExceedAction: "kick_oldest"},
+	}, nil)
+
+	// Shared TokenBucket across plain and composite identifiers.
+	bBase := reg.GetBucket("alice@subseek")
+	b1 := reg.GetBucket("vless-1x::alice@subseek")
+	b2 := reg.GetBucket("vmess-2x::alice@subseek")
+	if bBase != b1 || b1 != b2 {
+		t.Fatal("expected single shared TokenBucket across all inbounds for baseEmail")
+	}
+
+	// Shared DeviceLimit (2) and OnlineIPLimit (2, kick_oldest) across two inbounds.
+	var kicked1 atomic.Int32
+	var l1 *ConnLease
+	var err error
+	l1, err = reg.AcquireConnWithInbound("alice@subseek", "vless-1x", "10.0.0.1:1001", func() {
+		kicked1.Add(1)
+		l1.Release()
+	})
+	if err != nil {
+		t.Fatalf("acquire vless-1x conn: %v", err)
+	}
+	mu.Lock()
+	now = now.Add(2 * time.Second)
+	mu.Unlock()
+	l2, err := reg.AcquireConnWithInbound("vmess-2x::alice@subseek", "", "10.0.0.2:2002", nil)
+	if err != nil {
+		t.Fatalf("acquire vmess-2x conn: %v", err)
+	}
+
+	// Same IP on a 3rd connection must be rejected by shared DeviceLimit=2.
+	if _, err := reg.AcquireConnWithInbound("alice@subseek", "vless-1x", "10.0.0.2:2003", nil); err != ErrDeviceLimitExceeded {
+		t.Fatalf("expected shared ErrDeviceLimitExceeded, got %v", err)
+	}
+
+	// A 3rd IP must evict the oldest IP (10.0.0.1 on vless-1x) and admit on vmess-2x.
+	mu.Lock()
+	now = now.Add(2 * time.Second)
+	mu.Unlock()
+	l3, err := reg.AcquireConnWithInbound("alice@subseek", "vmess-2x", "10.0.0.3:3003", nil)
+	if err != nil {
+		t.Fatalf("expected kick_oldest across inbounds to succeed, got %v", err)
+	}
+	if kicked1.Load() != 1 {
+		t.Fatalf("expected oldest vless-1x conn kicked, got %d", kicked1.Load())
+	}
+
+	// Online-only snapshot (before any bytes transferred) must not drop active conn/IPs.
+	onlineOnly := reg.SnapshotAndReset(now)
+	if len(onlineOnly) != 1 || onlineOnly[0].Email != "alice@subseek" || onlineOnly[0].InboundTag != "vmess-2x" || onlineOnly[0].ActiveConns != 2 || len(onlineOnly[0].OnlineIPs) != 2 {
+		t.Fatalf("unexpected online-only snapshot: %+v", onlineOnly)
+	}
+
+	// Concurrent uplink & downlink across both inbounds using RateWriter & RateReader.
+	// Explicit inboundTag must take precedence over embedded tag in raw email.
+	var wg sync.WaitGroup
+	writeN := func(email, tag string, isUp bool, sz int) {
+		defer wg.Done()
+		dw := &discardBufWriter{}
+		rw := NewRateWriter(context.Background(), dw, reg, email, tag, isUp)
+		b := buf.NewWithSize(int32(sz))
+		_, _ = b.Write(make([]byte, sz))
+		if err := rw.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Errorf("WriteMultiBuffer(%s,%s): %v", email, tag, err)
+		}
+	}
+	readN := func(email, tag string, isUp bool, sz int) {
+		defer wg.Done()
+		rr := NewRateReader(context.Background(), &staticBufReader{payload: make([]byte, sz)}, reg, email, tag, isUp)
+		mb, err := rr.ReadMultiBuffer()
+		if err != nil {
+			t.Errorf("ReadMultiBuffer(%s,%s): %v", email, tag, err)
+			return
+		}
+		buf.ReleaseMulti(mb)
+	}
+
+	for i := 0; i < 8; i++ {
+		wg.Add(4)
+		go writeN("wrong::alice@subseek", "vless-1x", true, 1000)
+		go readN("vless-1x::alice@subseek", "", false, 2000)
+		go writeN("vmess-2x::alice@subseek", "", true, 3000)
+		go readN("alice@subseek", "vmess-2x", false, 4000)
+	}
+	wg.Wait()
+
+	snaps := reg.SnapshotAndReset(now)
+	if len(snaps) != 2 {
+		t.Fatalf("expected 2 per-inbound deltas, got %+v", snaps)
+	}
+	if snaps[0].Email != "alice@subseek" || snaps[0].InboundTag != "vless-1x" ||
+		snaps[0].UpBytes != 8000 || snaps[0].DownBytes != 16000 ||
+		snaps[0].PeakUpBPS != 8000 || snaps[0].PeakDownBPS != 16000 ||
+		snaps[0].ActiveConns != 0 {
+		t.Fatalf("unexpected vless-1x delta: %+v", snaps[0])
+	}
+	if snaps[1].Email != "alice@subseek" || snaps[1].InboundTag != "vmess-2x" ||
+		snaps[1].UpBytes != 24000 || snaps[1].DownBytes != 32000 ||
+		snaps[1].PeakUpBPS != 24000 || snaps[1].PeakDownBPS != 32000 ||
+		snaps[1].ActiveConns != 2 {
+		t.Fatalf("unexpected vmess-2x delta: %+v", snaps[1])
+	}
+
+	l2.Release()
+	l3.Release()
+	if reg.TotalActiveConns() != 0 {
+		t.Fatalf("expected 0 active conns after release, got %d", reg.TotalActiveConns())
+	}
+}
+
+func TestWrapVisionConnCompositeEmailSharedBucketAndTag(t *testing.T) {
+	reg := NewRegistry()
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	// Unlimited user still takes zero-copy fast path even with composite tag.
+	if got := reg.WrapVisionConn("vision-1x::alice@subseek", c1); got != nil {
+		t.Fatalf("expected nil for unlimited composite user, got %T", got)
+	}
+
+	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
+		{Email: "alice@subseek", SpeedLimitBPS: 512 * 1024},
+	}, nil)
+
+	a1, a2 := net.Pipe()
+	b1, b2 := net.Pipe()
+	defer a2.Close()
+	defer b2.Close()
+
+	rc1 := reg.WrapVisionConn("vision-1x::alice@subseek", a1)
+	rc2 := reg.WrapVisionConn("vision-2x::alice@subseek", b1)
+	if rc1 == nil || rc2 == nil {
+		t.Fatal("expected wrapped RateConn for limited user across both Vision inbounds")
+	}
+	r1, ok1 := rc1.(*RateConn)
+	r2, ok2 := rc2.(*RateConn)
+	if !ok1 || !ok2 {
+		t.Fatalf("expected *RateConn, got %T and %T", rc1, rc2)
+	}
+	if r1.user != r2.user || r1.user.bucket != r2.user.bucket {
+		t.Fatal("expected both Vision connections to share the same userState and TokenBucket")
+	}
+
+	drain := func(c net.Conn, done chan struct{}) {
+		defer close(done)
+		_, _ = io.Copy(io.Discard, c)
+	}
+	d1 := make(chan struct{})
+	d2 := make(chan struct{})
+	go drain(a2, d1)
+	go drain(b2, d2)
+
+	if _, err := rc1.Write(make([]byte, 1024)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc2.Write(make([]byte, 2048)); err != nil {
+		t.Fatal(err)
+	}
+	_ = rc1.Close()
+	_ = rc2.Close()
+	<-d1
+	<-d2
+
+	snaps := reg.SnapshotAndReset(time.Now())
+	if len(snaps) != 2 {
+		t.Fatalf("expected 2 vision inbound deltas, got %+v", snaps)
+	}
+	if snaps[0].Email != "alice@subseek" || snaps[0].InboundTag != "vision-1x" || snaps[0].DownBytes != 1024 {
+		t.Fatalf("unexpected vision-1x delta: %+v", snaps[0])
+	}
+	if snaps[1].Email != "alice@subseek" || snaps[1].InboundTag != "vision-2x" || snaps[1].DownBytes != 2048 {
+		t.Fatalf("unexpected vision-2x delta: %+v", snaps[1])
+	}
 }
