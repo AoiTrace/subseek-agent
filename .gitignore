@@ -1,0 +1,23 @@
+# Binaries
+/subseek-agent
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Local runtime state & secrets
+/data/
+*.db
+*.db-wal
+*.db-shm
+.env
+*.key
+*.pem
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+go.work
+go.work.sum
