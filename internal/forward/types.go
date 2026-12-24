@@ -66,12 +66,12 @@ func ValidateRule(r protocol.ForwardRule) error {
 	if r.ListenAddr != "" && net.ParseIP(r.ListenAddr) == nil {
 		return fmt.Errorf("rule %s: invalid listen_addr %q", r.ID, r.ListenAddr)
 	}
-	targets := ruleTargets(r)
+	targets := rawRuleTargets(r)
 	if len(targets) == 0 {
 		return fmt.Errorf("rule %s: at least one target host is required", r.ID)
 	}
 	for _, t := range targets {
-		if !hostNameRe.MatchString(t) {
+		if !isValidTargetHost(t) {
 			return fmt.Errorf("rule %s: invalid target host %q", r.ID, t)
 		}
 	}
@@ -97,7 +97,21 @@ func ValidateRule(r protocol.ForwardRule) error {
 	return nil
 }
 
-func ruleTargets(r protocol.ForwardRule) []string {
+func isValidTargetHost(raw string) bool {
+	t := strings.TrimSpace(raw)
+	if t == "" || strings.HasPrefix(t, "-") {
+		return false
+	}
+	if strings.HasPrefix(t, "[") || strings.HasSuffix(t, "]") {
+		if !strings.HasPrefix(t, "[") || !strings.HasSuffix(t, "]") {
+			return false
+		}
+		return net.ParseIP(t[1:len(t)-1]) != nil
+	}
+	return hostNameRe.MatchString(t)
+}
+
+func rawRuleTargets(r protocol.ForwardRule) []string {
 	if len(r.Targets) > 0 {
 		out := make([]string, 0, len(r.Targets))
 		for _, t := range r.Targets {
@@ -111,6 +125,18 @@ func ruleTargets(r protocol.ForwardRule) []string {
 		return []string{s}
 	}
 	return nil
+}
+
+func ruleTargets(r protocol.ForwardRule) []string {
+	raw := rawRuleTargets(r)
+	for i, t := range raw {
+		if strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]") {
+			if ip := net.ParseIP(t[1 : len(t)-1]); ip != nil {
+				raw[i] = ip.String()
+			}
+		}
+	}
+	return raw
 }
 
 func ruleRequiresRelay(r protocol.ForwardRule) bool {

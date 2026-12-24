@@ -836,8 +836,8 @@ type ReturnRouteResult struct {
 type MediaUnlockResult struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
-	Category  string `json:"category"` // "streaming" | "ai" | "platform"
-	Status    string `json:"status"`   // "yes" | "no" | "originals_only" | "region_limited" | "error"
+	Category  string `json:"category"` // "streaming" | "ai" | "social_exchange"
+	Status    string `json:"status"`   // "yes" | "no" | "org_only" | "region_limited" | "error"
 	Region    string `json:"region,omitempty"`
 	LatencyMs int64  `json:"latency_ms"`
 	Detail    string `json:"detail,omitempty"`

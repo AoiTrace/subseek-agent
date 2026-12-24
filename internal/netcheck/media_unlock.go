@@ -18,13 +18,33 @@ const (
 	defaultUA          = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-// UnlockSpec defines one streaming, AI, or platform unlock probe.
+// UnlockSpec defines one streaming, AI, or social/exchange unlock probe.
 type UnlockSpec struct {
 	ID       string
 	Name     string
-	Category string // "streaming" | "ai" | "platform"
+	Category string // "streaming" | "ai" | "social_exchange"
 	URL      string
 	Parse    func(statusCode int, headers http.Header, body string) (status, region, detail string)
+}
+
+var unlockIDAliases = map[string]string{
+	"max":     "max_hbo",
+	"abematv": "abema_tv",
+	"gemini":  "google_gemini",
+}
+
+var unlockLegacyAliases = map[string]string{
+	"max_hbo":       "max",
+	"abema_tv":      "abematv",
+	"google_gemini": "gemini",
+}
+
+func canonicalUnlockID(id string) string {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if canon, ok := unlockIDAliases[norm]; ok {
+		return canon
+	}
+	return norm
 }
 
 var (
@@ -85,7 +105,7 @@ func UnlockCatalog() []UnlockSpec {
 				case http.StatusOK:
 					return "yes", reg, "Full Unlock"
 				case http.StatusNotFound:
-					return "originals_only", reg, "Originals Only"
+					return "org_only", reg, "Originals Only"
 				case http.StatusForbidden:
 					return "no", reg, "Blocked"
 				default:
@@ -143,7 +163,7 @@ func UnlockCatalog() []UnlockSpec {
 			},
 		},
 		{
-			ID: "max", Name: "Max/HBO", Category: "streaming",
+			ID: "max_hbo", Name: "Max/HBO", Category: "streaming",
 			URL: "https://www.max.com/",
 			Parse: func(code int, h http.Header, body string) (string, string, string) {
 				return parseStandardGeo(h, code, body, "not available in your region", "geo-blocked", "max is not available")
@@ -158,7 +178,7 @@ func UnlockCatalog() []UnlockSpec {
 					return "no", reg, "Region Restricted"
 				}
 				if containsAnyFold(body, "originals only") {
-					return "originals_only", reg, "Originals Only"
+					return "org_only", reg, "Originals Only"
 				}
 				if code >= 200 && code < 400 {
 					return "yes", reg, "Available"
@@ -198,7 +218,7 @@ func UnlockCatalog() []UnlockSpec {
 			},
 		},
 		{
-			ID: "abematv", Name: "AbemaTV", Category: "streaming",
+			ID: "abema_tv", Name: "AbemaTV", Category: "streaming",
 			URL: "https://api.abema.io/v1/ip/check?device=android",
 			Parse: func(code int, h http.Header, body string) (string, string, string) {
 				reg := extractRegion(h, body)
@@ -231,7 +251,7 @@ func UnlockCatalog() []UnlockSpec {
 			},
 		},
 		{
-			ID: "gemini", Name: "Google Gemini", Category: "ai",
+			ID: "google_gemini", Name: "Google Gemini", Category: "ai",
 			URL: "https://gemini.google.com/",
 			Parse: func(code int, h http.Header, body string) (string, string, string) {
 				return parseStandardGeo(h, code, body, "gemini isn't currently supported in your country", "not available in your country")
@@ -284,30 +304,30 @@ func UnlockCatalog() []UnlockSpec {
 			},
 		},
 
-		// Platforms (4)
+		// Social & Exchange (4)
 		{
-			ID: "reddit", Name: "Reddit", Category: "platform",
+			ID: "reddit", Name: "Reddit", Category: "social_exchange",
 			URL: "https://www.reddit.com/",
 			Parse: func(code int, h http.Header, body string) (string, string, string) {
 				return parseStandardGeo(h, code, body, "whoa there, pardner", "blocked by network security")
 			},
 		},
 		{
-			ID: "instagram", Name: "Instagram", Category: "platform",
+			ID: "instagram", Name: "Instagram", Category: "social_exchange",
 			URL: "https://www.instagram.com/",
 			Parse: func(code int, h http.Header, body string) (string, string, string) {
 				return parseStandardGeo(h, code, body, "not available in your country", "restricted in your region")
 			},
 		},
 		{
-			ID: "binance", Name: "Binance", Category: "platform",
+			ID: "binance", Name: "Binance", Category: "social_exchange",
 			URL: "https://api.binance.com/api/v3/ping",
 			Parse: func(code int, h http.Header, body string) (string, string, string) {
 				return parseStandardGeo(h, code, body, "restricted location", "service unavailable from a restricted location")
 			},
 		},
 		{
-			ID: "okx", Name: "OKX", Category: "platform",
+			ID: "okx", Name: "OKX", Category: "social_exchange",
 			URL: "https://www.okx.com/api/v5/public/time",
 			Parse: func(code int, h http.Header, body string) (string, string, string) {
 				return parseStandardGeo(h, code, body, "restricted jurisdiction", "service is not available in your region")
@@ -322,7 +342,9 @@ func (c *Checker) runMediaUnlock(ctx context.Context, filter []string, timeout t
 	if len(filter) > 0 {
 		allow := make(map[string]struct{}, len(filter))
 		for _, id := range filter {
-			allow[strings.ToLower(strings.TrimSpace(id))] = struct{}{}
+			if canon := canonicalUnlockID(id); canon != "" {
+				allow[canon] = struct{}{}
+			}
 		}
 		selected = make([]UnlockSpec, 0, len(allow))
 		for _, spec := range catalog {
@@ -373,6 +395,10 @@ func (c *Checker) checkOneUnlock(ctx context.Context, cli *http.Client, spec Unl
 	if c.BaseURLOverride != nil {
 		if ov, ok := c.BaseURLOverride[spec.ID]; ok && ov != "" {
 			targetURL = ov
+		} else if legacy, hasLegacy := unlockLegacyAliases[spec.ID]; hasLegacy {
+			if ov, ok := c.BaseURLOverride[legacy]; ok && ov != "" {
+				targetURL = ov
+			}
 		}
 	}
 

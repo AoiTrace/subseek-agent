@@ -137,12 +137,29 @@ func TestExternalIperf3ArgsAndJSONParsing(t *testing.T) {
 		}`), nil
 	}
 
-	// Flag injection target host rejected.
-	bad := svc.Handle(context.Background(), protocol.ForwardIperf3Payload{
-		TaskID: "inj", Action: "run_client", TargetHost: "-c;id", TargetPort: 5201,
-	})
-	if bad.OK {
-		t.Fatal("expected flag injection host rejected")
+	// Flag injection target hosts rejected.
+	for _, evil := range []string{"-c;id", "--help", "[not-ip]", "[::1", "bad host"} {
+		bad := svc.Handle(context.Background(), protocol.ForwardIperf3Payload{
+			TaskID: "inj", Action: "run_client", TargetHost: evil, TargetPort: 5201,
+		})
+		if bad.OK {
+			t.Fatalf("expected host %q rejected", evil)
+		}
+	}
+
+	// IPv6 targets (bare and bracketed) accepted and normalized cleanly.
+	for _, v6 := range []string{"::1", "[::1]", "2001:db8::42"} {
+		v6Res := svc.Handle(context.Background(), protocol.ForwardIperf3Payload{
+			TaskID: "v6", Action: "run_client", TargetHost: v6, TargetPort: 5201,
+			DurationSec: 5, Streams: 2,
+		})
+		if !v6Res.OK {
+			t.Fatalf("expected IPv6 host %q accepted, got %+v", v6, v6Res)
+		}
+		want := strings.Trim(v6, "[]")
+		if len(capturedArgs) < 3 || capturedArgs[2] != want {
+			t.Fatalf("expected normalized -c %q, got args=%v", want, capturedArgs)
+		}
 	}
 
 	res := svc.Handle(context.Background(), protocol.ForwardIperf3Payload{

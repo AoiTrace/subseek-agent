@@ -396,3 +396,34 @@ func TestMultiHopUDPUOAAndMaxConns(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRuleTargetHostSecurityAndIPv6(t *testing.T) {
+	for _, bad := range []string{"-evil", "--flag", "[not-an-ip]", "[::1", "bad host"} {
+		err := ValidateRule(protocol.ForwardRule{
+			ID: "r-bad", Protocol: "tcp", ListenPort: 8080, TargetHost: bad, TargetPort: 9090, Enabled: true,
+		})
+		if err == nil {
+			t.Fatalf("expected target_host %q to be rejected", bad)
+		}
+	}
+	for _, bad := range []string{"-t", "--opt"} {
+		err := ValidateRule(protocol.ForwardRule{
+			ID: "r-bad-list", Protocol: "tcp", ListenPort: 8080, Targets: []string{"127.0.0.1", bad}, TargetPort: 9090, Enabled: true,
+		})
+		if err == nil {
+			t.Fatalf("expected targets entry %q to be rejected", bad)
+		}
+	}
+	for _, good := range []string{"::1", "[::1]", "2001:db8::1", "[2001:db8::1]", "198.51.100.2", "edge.example.com"} {
+		r := protocol.ForwardRule{
+			ID: "r-ok", Protocol: "tcp", ListenPort: 8080, TargetHost: good, TargetPort: 9090, Enabled: true,
+		}
+		if err := ValidateRule(r); err != nil {
+			t.Fatalf("expected target_host %q to be accepted, got %v", good, err)
+		}
+		got := ruleTargets(r)
+		if len(got) != 1 || strings.ContainsAny(got[0], "[]") {
+			t.Fatalf("expected normalized target without brackets for %q, got %v", good, got)
+		}
+	}
+}

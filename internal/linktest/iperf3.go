@@ -36,7 +36,29 @@ const (
 	builtinChunkSize    = 64 * 1024
 )
 
-var safeTargetHostRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,252}$`)
+var safeDomainRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$`)
+
+func normalizeSafeTargetHost(raw string) (string, error) {
+	host := strings.TrimSpace(raw)
+	if host == "" || strings.HasPrefix(host, "-") {
+		return "", fmt.Errorf("invalid target_host %q", raw)
+	}
+	bracketed := false
+	if strings.HasPrefix(host, "[") || strings.HasSuffix(host, "]") {
+		if !strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]") {
+			return "", fmt.Errorf("invalid target_host %q", raw)
+		}
+		host = host[1 : len(host)-1]
+		bracketed = true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), nil
+	}
+	if bracketed || !safeDomainRe.MatchString(host) {
+		return "", fmt.Errorf("invalid target_host %q", raw)
+	}
+	return host, nil
+}
 
 type tempSpeedServer struct {
 	port      int
@@ -435,9 +457,9 @@ func (ts *tempSpeedServer) handleDataConn(ttlCtx context.Context, conn net.Conn,
 }
 
 func (s *Service) runClient(ctx context.Context, req protocol.ForwardIperf3Payload) protocol.ForwardIperf3ResultPayload {
-	host := strings.TrimSpace(req.TargetHost)
-	if !safeTargetHostRe.MatchString(host) {
-		return protocol.ForwardIperf3ResultPayload{TaskID: req.TaskID, Error: fmt.Sprintf("invalid target_host %q", req.TargetHost)}
+	host, herr := normalizeSafeTargetHost(req.TargetHost)
+	if herr != nil {
+		return protocol.ForwardIperf3ResultPayload{TaskID: req.TaskID, Error: herr.Error()}
 	}
 	if req.TargetPort < 1 || req.TargetPort > 65535 {
 		return protocol.ForwardIperf3ResultPayload{TaskID: req.TaskID, Error: "invalid target_port"}

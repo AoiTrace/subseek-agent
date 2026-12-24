@@ -60,9 +60,12 @@ func TestAll24MediaUnlockItemsOffline(t *testing.T) {
 		case "/bahamut":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"animeSn":14667}`))
-		case "/abematv":
+		case "/abema_tv":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"isoCountryCode":"JP"}`))
+		case "/prime-orig":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`Originals Only`))
 		case "/chatgpt":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("fl=1\nloc=US\n"))
@@ -162,6 +165,16 @@ func TestAll24MediaUnlockItemsOffline(t *testing.T) {
 	if byID["netflix"].Status != "yes" || byID["netflix"].Region != "SG" {
 		t.Fatalf("unexpected netflix: %+v", byID["netflix"])
 	}
+	for _, id := range []string{"max_hbo", "abema_tv", "google_gemini"} {
+		if _, ok := byID[id]; !ok {
+			t.Fatalf("missing canonical unlock id %q", id)
+		}
+	}
+	for _, id := range []string{"reddit", "instagram", "binance", "okx"} {
+		if byID[id].Category != "social_exchange" {
+			t.Fatalf("expected %s category=social_exchange, got %q", id, byID[id].Category)
+		}
+	}
 	if byID["claude"].Status != "no" {
 		t.Fatalf("expected claude blocked, got %+v", byID["claude"])
 	}
@@ -178,12 +191,36 @@ func TestAll24MediaUnlockItemsOffline(t *testing.T) {
 		t.Fatalf("unexpected gfw_checks: %+v", res.GFWChecks)
 	}
 
-	// Verify Netflix Originals Only case.
-	checker.BaseURLOverride = map[string]string{"netflix": srv.URL + "/netflix-orig"}
+	// Verify Netflix & Prime Video org_only status and legacy alias compatibility.
+	checker.BaseURLOverride = map[string]string{
+		"netflix":     srv.URL + "/netflix-orig",
+		"prime_video": srv.URL + "/prime-orig",
+		"max":         srv.URL + "/max_hbo",
+		"abematv":     srv.URL + "/abema_tv",
+		"gemini":      srv.URL + "/google_gemini",
+	}
 	origRes := checker.Run(context.Background(), protocol.ProbeNetcheckPayload{
-		TaskID: "nc-orig", RunMediaUnlock: true, UnlockItems: []string{"netflix"}, TimeoutMs: 2000,
+		TaskID:         "nc-orig",
+		RunMediaUnlock: true,
+		UnlockItems:    []string{"netflix", "prime_video", "max", "abematv", "gemini"},
+		TimeoutMs:      2000,
 	})
-	if len(origRes.MediaUnlock) != 1 || origRes.MediaUnlock[0].Status != "originals_only" {
-		t.Fatalf("expected originals_only, got %+v", origRes.MediaUnlock)
+	if len(origRes.MediaUnlock) != 5 {
+		t.Fatalf("expected 5 alias/org_only results, got %d (%+v)", len(origRes.MediaUnlock), origRes.MediaUnlock)
+	}
+	aliasByID := make(map[string]protocol.MediaUnlockResult, 5)
+	for _, m := range origRes.MediaUnlock {
+		aliasByID[m.ID] = m
+	}
+	if aliasByID["netflix"].Status != "org_only" {
+		t.Fatalf("expected netflix org_only, got %+v", aliasByID["netflix"])
+	}
+	if aliasByID["prime_video"].Status != "org_only" {
+		t.Fatalf("expected prime_video org_only, got %+v", aliasByID["prime_video"])
+	}
+	for _, id := range []string{"max_hbo", "abema_tv", "google_gemini"} {
+		if aliasByID[id].Status != "yes" {
+			t.Fatalf("expected legacy alias filter to resolve %s=yes, got %+v", id, aliasByID[id])
+		}
 	}
 }
