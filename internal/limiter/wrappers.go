@@ -10,8 +10,10 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 )
 
-// RateWriter implements xray common/buf.Writer with dynamic token-bucket throttling
-// and byte/peak accounting. It preserves ownership semantics of buf.MultiBuffer.
+// RateWriter implements xray common/buf.Writer with hot mid-connection throttling
+// and lock-free-friendly unlimited fast-path accounting.
+// When effective rate <= 0, bytes & 1s peak BPS are recorded and MultiBuffer passes
+// directly to inner without entering TokenBucket.WaitN.
 type RateWriter struct {
 	ctx      context.Context
 	inner    buf.Writer
@@ -34,20 +36,25 @@ func NewRateWriter(ctx context.Context, inner buf.Writer, reg *Registry, email s
 	}
 }
 
-// WriteMultiBuffer throttles mb according to the user's live TokenBucket (or passes
-// straight through when unlimited) and delegates to the underlying Writer.
+// WriteMultiBuffer dynamically checks the user's live speed policy on every write:
+// unlimited -> records bytes/peak and passes straight through;
+// limited   -> paces through TokenBucket immediately (works mid-connection!).
 func (w *RateWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	size := mb.Len()
 	if size > 0 {
-		w.user.effectiveRate(w.nowFn())
-		if err := w.user.bucket.WaitN(w.ctx, int(size)); err != nil {
-			buf.ReleaseMulti(mb)
-			return err
+		now := w.nowFn()
+		rate := w.user.effectiveRate(now)
+		if rate > 0 {
+			if err := w.user.bucket.WaitN(w.ctx, int(size)); err != nil {
+				buf.ReleaseMulti(mb)
+				return err
+			}
+			now = w.nowFn()
 		}
 		if w.isUplink {
-			w.user.recordUp(int64(size), w.nowFn())
+			w.user.recordUp(int64(size), now)
 		} else {
-			w.user.recordDown(int64(size), w.nowFn())
+			w.user.recordDown(int64(size), now)
 		}
 	}
 	return w.inner.WriteMultiBuffer(mb)
@@ -63,8 +70,8 @@ func (w *RateWriter) Interrupt() {
 	common.Interrupt(w.inner)
 }
 
-// RateReader implements xray common/buf.Reader and buf.TimeoutReader with dynamic
-// token-bucket throttling and byte/peak accounting.
+// RateReader implements xray common/buf.Reader and buf.TimeoutReader with hot
+// mid-connection throttling and unlimited fast-path peak/byte accounting.
 type RateReader struct {
 	ctx      context.Context
 	inner    buf.Reader
@@ -89,15 +96,19 @@ func NewRateReader(ctx context.Context, inner buf.Reader, reg *Registry, email s
 
 func (r *RateReader) throttle(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
 	if n := mb.Len(); n > 0 {
-		r.user.effectiveRate(r.nowFn())
-		if werr := r.user.bucket.WaitN(r.ctx, int(n)); werr != nil {
-			buf.ReleaseMulti(mb)
-			return nil, werr
+		now := r.nowFn()
+		rate := r.user.effectiveRate(now)
+		if rate > 0 {
+			if werr := r.user.bucket.WaitN(r.ctx, int(n)); werr != nil {
+				buf.ReleaseMulti(mb)
+				return nil, werr
+			}
+			now = r.nowFn()
 		}
 		if r.isUplink {
-			r.user.recordUp(int64(n), r.nowFn())
+			r.user.recordUp(int64(n), now)
 		} else {
-			r.user.recordDown(int64(n), r.nowFn())
+			r.user.recordDown(int64(n), now)
 		}
 	}
 	return mb, err
@@ -155,14 +166,17 @@ func NewRateConn(conn net.Conn, user *userState, nowFn func() time.Time) *RateCo
 func (c *RateConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
-		c.user.effectiveRate(c.nowFn())
-		if werr := c.user.bucket.WaitN(c.ctx, n); werr != nil {
-			if err != nil {
-				return n, err
+		now := c.nowFn()
+		if c.user.effectiveRate(now) > 0 {
+			if werr := c.user.bucket.WaitN(c.ctx, n); werr != nil {
+				if err != nil {
+					return n, err
+				}
+				return n, werr
 			}
-			return n, werr
+			now = c.nowFn()
 		}
-		c.user.recordUp(int64(n), c.nowFn())
+		c.user.recordUp(int64(n), now)
 	}
 	return n, err
 }
@@ -174,19 +188,22 @@ func (c *RateConn) Write(p []byte) (int, error) {
 	}
 	total := 0
 	for len(p) > 0 {
-		c.user.effectiveRate(c.nowFn())
-		maxChunk := c.user.bucket.MaxChunk()
+		now := c.nowFn()
+		rate := c.user.effectiveRate(now)
 		chunk := len(p)
-		if maxChunk > 0 && chunk > maxChunk {
-			chunk = maxChunk
-		}
-		if err := c.user.bucket.WaitN(c.ctx, chunk); err != nil {
-			return total, err
+		if rate > 0 {
+			if maxChunk := c.user.bucket.MaxChunk(); maxChunk > 0 && chunk > maxChunk {
+				chunk = maxChunk
+			}
+			if err := c.user.bucket.WaitN(c.ctx, chunk); err != nil {
+				return total, err
+			}
+			now = c.nowFn()
 		}
 		n, err := c.Conn.Write(p[:chunk])
 		if n > 0 {
 			total += n
-			c.user.recordDown(int64(n), c.nowFn())
+			c.user.recordDown(int64(n), now)
 		}
 		if err != nil {
 			return total, err

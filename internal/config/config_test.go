@@ -10,7 +10,7 @@ func TestConfigLoadSaveAndValidate(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent.yaml")
 	cfg := DefaultConfig()
-	cfg.ServerID = "node-1"
+	cfg.ServerID = 12
 	cfg.Token = "tok"
 	cfg.Secret = "sec"
 	cfg.MasterURL = "https://panel.example.com"
@@ -27,24 +27,25 @@ func TestConfigLoadSaveAndValidate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if loaded.ServerID != "node-1" || len(loaded.BackupMasterURLs) != 5 || loaded.AgentDomain != "agent.example.com" {
+	if loaded.ServerID != 12 || len(loaded.BackupMasterURLs) != 5 || loaded.AgentDomain != "agent.example.com" {
 		t.Fatalf("unexpected loaded config: %+v", loaded)
 	}
 
-	// Reject > 5 backups.
 	loaded.BackupMasterURLs = append(loaded.BackupMasterURLs, "https://b6")
 	if err := loaded.Validate(); err == nil {
 		t.Fatalf("expected error for 6 backup_master_urls")
 	}
 
-	// JSON load check.
 	jpath := filepath.Join(dir, "agent.json")
-	if err := os.WriteFile(jpath, []byte(`{"master_url":"https://m","token":"t","secret":"s","role":"lite_landing"}`), 0o600); err != nil {
+	if err := os.WriteFile(jpath, []byte(`{"server_id":7,"master_url":"https://m","token":"t","secret":"s","role":"lite_landing"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	jcfg, err := Load(jpath)
 	if err != nil {
 		t.Fatalf("Load json: %v", err)
+	}
+	if jcfg.ServerID != 7 {
+		t.Fatalf("expected server_id 7, got %d", jcfg.ServerID)
 	}
 	if err := jcfg.Validate(); err != nil {
 		t.Fatalf("Validate json: %v", err)

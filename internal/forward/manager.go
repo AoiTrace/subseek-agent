@@ -84,7 +84,7 @@ func (m *Manager) Sync(ctx context.Context, req protocol.ForwardSyncPayload) pro
 	defer m.mu.Unlock()
 
 	var lastErr error
-	for _, eng := range m.candidates(req.Engine) {
+	for _, eng := range m.candidates(req.EffectiveEngine()) {
 		if err := eng.Sync(ctx, req.Rules); err != nil {
 			lastErr = err
 			continue
@@ -93,10 +93,14 @@ func (m *Manager) Sync(ctx context.Context, req protocol.ForwardSyncPayload) pro
 			_ = m.active.Close()
 		}
 		m.active = eng
+		stats := eng.Status()
 		return protocol.ForwardStatusPayload{
-			OK:     true,
-			Engine: eng.Kind(),
-			Rules:  eng.Status(),
+			OK:           true,
+			Version:      req.Version,
+			ActiveEngine: eng.Kind(),
+			Engine:       eng.Kind(),
+			RuleBytes:    aggregateRuleBytes(stats),
+			Rules:        stats,
 		}
 	}
 	errStr := "no forwarding engine available"
@@ -115,12 +119,15 @@ func (m *Manager) Status() protocol.ForwardStatusPayload {
 	eng := m.active
 	m.mu.Unlock()
 	if eng == nil {
-		return protocol.ForwardStatusPayload{OK: true, Engine: "none"}
+		return protocol.ForwardStatusPayload{OK: true, ActiveEngine: "none", Engine: "none"}
 	}
+	stats := eng.Status()
 	return protocol.ForwardStatusPayload{
-		OK:     true,
-		Engine: eng.Kind(),
-		Rules:  eng.Status(),
+		OK:           true,
+		ActiveEngine: eng.Kind(),
+		Engine:       eng.Kind(),
+		RuleBytes:    aggregateRuleBytes(stats),
+		Rules:        stats,
 	}
 }
 
@@ -134,4 +141,15 @@ func (m *Manager) Close() error {
 		return eng.Close()
 	}
 	return nil
+}
+
+func aggregateRuleBytes(stats []protocol.ForwardRuleStatus) map[string]int64 {
+	if len(stats) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(stats))
+	for _, st := range stats {
+		out[st.ID] = st.BytesUp + st.BytesDown
+	}
+	return out
 }

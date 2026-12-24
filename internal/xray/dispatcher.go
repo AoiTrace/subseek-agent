@@ -282,10 +282,9 @@ func (d *RateLimitDispatcher) Dispatch(ctx context.Context, dest net.Destination
 	}
 	context.AfterFunc(ctx, lease.Release)
 
-	// Zero-overhead passthrough when the user has no active speed limit.
-	if !reg.ShouldLimit(email) {
-		return link, nil
-	}
+	// Always attach lightweight RateWriter/RateReader so already-open long connections
+	// react immediately to mid-stream ratelimit.push updates and track peak BPS.
+	// When unlimited, RateWriter/RateReader bypass TokenBucket.WaitN cleanly.
 	// In Dispatch(), returned inboundLink has Writer=uplink, Reader=downlink.
 	link.Writer = limiter.NewRateWriter(ctx, link.Writer, reg, email, true)
 	link.Reader = limiter.NewRateReader(ctx, link.Reader, reg, email, false)
@@ -310,10 +309,7 @@ func (d *RateLimitDispatcher) DispatchLink(ctx context.Context, dest net.Destina
 	}
 	defer lease.Release()
 
-	// Zero-overhead passthrough when the user has no active speed limit.
-	if !reg.ShouldLimit(email) {
-		return d.inner.DispatchLink(ctx, dest, link)
-	}
+	// Always attach lightweight RateReader/RateWriter for hot mid-connection limits and peak BPS.
 	// In DispatchLink(), outboundLink has Reader=uplink, Writer=downlink (matches xray WrapLink).
 	wrapped := &transport.Link{
 		Reader: limiter.NewRateReader(ctx, link.Reader, reg, email, true),

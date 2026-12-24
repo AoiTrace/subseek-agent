@@ -13,6 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"math"
+
+	"github.com/AoiTrace/subseek-agent/internal/netguard"
 	"github.com/AoiTrace/subseek-agent/internal/protocol"
 )
 
@@ -64,14 +67,7 @@ func NewProber(opts ...ProberOption) *Prober {
 
 // IsDisallowedIP returns true for loopback, private, link-local, multicast, or unspecified IPs.
 func IsDisallowedIP(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	return !addr.IsValid() ||
-		addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified()
+	return netguard.IsDisallowedIP(addr)
 }
 
 // ProbeAll tests all requested domains concurrently (capped at 16 or role limit)
@@ -145,7 +141,7 @@ func (p *Prober) ProbeAll(ctx context.Context, req protocol.RealityProbePayload,
 
 func (p *Prober) probeOne(ctx context.Context, rawDomain string, port int, timeout time.Duration) protocol.ProbeTargetResult {
 	domain := strings.TrimSpace(rawDomain)
-	res := protocol.ProbeTargetResult{Domain: domain}
+	res := protocol.ProbeTargetResult{Domain: domain, LatencyMs: -1}
 	if domain == "" {
 		res.Error = "empty domain"
 		return res
@@ -236,6 +232,7 @@ func (p *Prober) probeOne(ctx context.Context, rawDomain string, port int, timeo
 		res.CertValid = verr == nil
 	}
 
+	res.LatencyMs = int64(math.Round(res.TotalRTTMs))
 	res.OK = true
 	return res
 }

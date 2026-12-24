@@ -192,6 +192,10 @@ func TestEmbeddedXrayRealTrafficStatsAndDynamicRevoke(t *testing.T) {
 					"statsUserDownlink": true,
 					"statsUserOnline": true
 				}
+			},
+			"system": {
+				"statsInboundUplink": true,
+				"statsInboundDownlink": true
 			}
 		},
 		"inbounds": [{
@@ -233,13 +237,18 @@ func TestEmbeddedXrayRealTrafficStatsAndDynamicRevoke(t *testing.T) {
 	}
 
 	// 2. Verify stats.Manager counters and ScanInbounds.
-	traffic, _ := mgr.ReadStats(false)
+	traffic, inbTraffic, _ := mgr.ReadAllStats(false)
+	// Note: Xray's unmodified CounterConnection records inbound>>> bytes on Write/Read;
+	// user>>> counters record the exact full payload (20699B for 20480B payload + 219B headers).
+	if inbStat, ok := inbTraffic["vless-in"]; !ok || inbStat[0] == 0 || inbStat[1] == 0 {
+		t.Fatalf("unexpected inbound stats for vless-in: inb=%+v user=%+v payload=%d", inbTraffic, traffic, len(payload))
+	}
 	aliceStat, ok := traffic["alice@subseek"]
 	if !ok || aliceStat[0] == 0 || aliceStat[1] < int64(len(payload)) {
 		t.Fatalf("unexpected xray stats for alice: %+v", traffic)
 	}
-	inbounds, err := mgr.ScanInbounds(context.Background())
-	if err != nil || len(inbounds) != 1 || inbounds[0].UserCount != 2 {
+	inbounds, err := mgr.ScanInbounds(context.Background(), true)
+	if err != nil || len(inbounds) != 1 || len(inbounds[0].Users) != 2 || inbounds[0].Users[0].UUIDHash == "" || inbounds[0].Transport == "" {
 		t.Fatalf("ScanInbounds unexpected: err=%v list=%+v", err, inbounds)
 	}
 
@@ -508,13 +517,27 @@ func TestModeSwitchConfDirMergeAndGeoData(t *testing.T) {
 
 	reg := limiter.NewRegistry()
 	reg.ApplyPolicies(false, []wproto.UserRateLimitPolicy{{Email: "keep@subseek", SpeedLimitBPS: 4096}}, nil)
-	ctrl := NewController(ModeExternal, reg, ext, geoDir, geoSrv.URL+"/geoip.dat", geoSrv.URL+"/geosite.dat")
+	ctrl := NewController(ModeExternal, reg, ext, geoDir, "", "")
+	// Default SSRF guard blocks http://127.0.0.1 geodata download.
+	blockedRes := ctrl.SwitchMode(context.Background(), wproto.XrayModeSwitchPayload{
+		TargetMode:    ModeEmbedded,
+		MergeConfDir:  true,
+		EnsureGeoData: true,
+		GeoDataURLs:   map[string]string{"geoip": geoSrv.URL + "/geoip.dat", "geosite": geoSrv.URL + "/geosite.dat"},
+		ConfDir:       confDir,
+	})
+	if blockedRes.OK {
+		t.Fatal("expected default SSRF/HTTPS guard to block http://127.0.0.1 geodata URL")
+	}
+	ctrl.SetAllowInsecureGeoDataDownload(true)
 	defer ctrl.Close()
 
 	// Switch external -> embedded.
 	res := ctrl.SwitchMode(context.Background(), wproto.XrayModeSwitchPayload{
 		TargetMode:    ModeEmbedded,
+		MergeConfDir:  true,
 		EnsureGeoData: true,
+		GeoDataURLs:   map[string]string{"geoip": geoSrv.URL + "/geoip.dat", "geosite": geoSrv.URL + "/geosite.dat"},
 		ConfDir:       confDir,
 	})
 	if !res.OK || res.ActiveMode != ModeEmbedded || res.MergedFiles != 2 || !res.GeoDataReady {
@@ -616,15 +639,15 @@ func TestExternalManagerGRPC(t *testing.T) {
 	ctx := context.Background()
 
 	if err := ext.AddUser(ctx, wproto.UserCredential{
-		Tag:      "vless-ext",
+		InboundTag: "vless-ext",
 		Email:    "ext@subseek",
 		Protocol: "vless",
 		Account:  json.RawMessage(`{"id":"33333333-3333-3333-3333-333333333333"}`),
 	}); err != nil {
 		t.Fatalf("AddUser: %v", err)
 	}
-	list, err := ext.ListInbounds(ctx)
-	if err != nil || len(list) != 1 || list[0].UserCount != 1 {
+	list, err := ext.ListInbounds(ctx, true)
+	if err != nil || len(list) != 1 || len(list[0].Users) != 1 {
 		t.Fatalf("ListInbounds unexpected: err=%v list=%+v", err, list)
 	}
 	stats, err := ext.QueryUserStats(ctx, false)
@@ -634,8 +657,8 @@ func TestExternalManagerGRPC(t *testing.T) {
 	if err := ext.RemoveUser(ctx, "vless-ext", "ext@subseek"); err != nil {
 		t.Fatalf("RemoveUser: %v", err)
 	}
-	list2, _ := ext.ListInbounds(ctx)
-	if len(list2) != 1 || list2[0].UserCount != 0 {
+	list2, _ := ext.ListInbounds(ctx, true)
+	if len(list2) != 1 || len(list2[0].Users) != 0 {
 		t.Fatalf("expected 0 users after RemoveUser, got %+v", list2)
 	}
 }

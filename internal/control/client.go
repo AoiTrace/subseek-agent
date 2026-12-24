@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,9 +25,25 @@ import (
 // CommandHandler handles an incoming downlink envelope and optionally returns a reply envelope.
 type CommandHandler func(ctx context.Context, env protocol.Envelope) (*protocol.Envelope, error)
 
+// RegisterAckInfo captures dynamic runtime config received via register_ack or pull response.
+type RegisterAckInfo struct {
+	ServerID             int64
+	Role                 string
+	CommMode             string
+	XrayMode             string
+	AgentDomain          string
+	BackupMasterURLs     []string
+	ConfigVersion        int64
+	HeartbeatIntervalSec int
+	StatsIntervalSec     int
+	PullIntervalSec      int
+	TrafficLimitBytes    int64
+	NeedConfigSync       bool
+}
+
 // ClientConfig configures the three-mode (ws/http/pull) Master communication client.
 type ClientConfig struct {
-	ServerID              string
+	ServerID              int64
 	Token                 string
 	Secret                string
 	Version               string
@@ -36,6 +53,8 @@ type ClientConfig struct {
 	AgentDomain           string
 	BackupMasterURLs      []string
 	XrayMode              string
+	XrayVersion           string
+	ConfigVersion         int64
 	HeartbeatInterval     time.Duration
 	StatsInterval         time.Duration
 	PullInterval          time.Duration
@@ -45,7 +64,9 @@ type ClientConfig struct {
 
 	MetricsProvider func() protocol.SystemMetrics
 	StatsProvider   func() *protocol.StatsReportPayload
-	XrayStatusFn    func() (mode string, running bool, activeConns int64)
+	XrayStatusFn    func() (mode string, running bool, activeConns int, onlineUsers int)
+	ConfigVersionFn func() int64
+	OnRegisterAck   func(RegisterAckInfo)
 	Handler         CommandHandler
 	OnError         func(error)
 }
@@ -58,14 +79,20 @@ type Client struct {
 	httpCli   *http.Client
 	wsDialer  *websocket.Dialer
 
-	seq    atomic.Uint64
-	lastMu sync.Mutex
-	etag   string
+	cfgMu         sync.RWMutex
+	serverID      int64
+	role          string
+	masterURL     string
+	agentDomain   string
+	configVersion int64
+	hbInterval    time.Duration
+	statsInterval time.Duration
+	pullInterval  time.Duration
 
+	seq    atomic.Uint64
 	wsMu   sync.Mutex
 	wsConn *websocket.Conn
-
-	outCh chan protocol.Envelope
+	outCh  chan protocol.Envelope
 }
 
 // NewClient validates defaults and constructs a control plane Client.
@@ -102,13 +129,19 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: cfg.TLSInsecureSkipVerify,
 	}
-	transport := &http.Transport{
-		TLSClientConfig: tlsCfg,
-	}
+	transport := &http.Transport{TLSClientConfig: tlsCfg}
 	return &Client{
-		cfg:       cfg,
-		endpoints: eps,
-		backoff:   NewBackoff(),
+		cfg:           cfg,
+		endpoints:     eps,
+		backoff:       NewBackoff(),
+		serverID:      cfg.ServerID,
+		role:          cfg.Role,
+		masterURL:     cfg.MasterURL,
+		agentDomain:   cfg.AgentDomain,
+		configVersion: cfg.ConfigVersion,
+		hbInterval:    cfg.HeartbeatInterval,
+		statsInterval: cfg.StatsInterval,
+		pullInterval:  cfg.PullInterval,
 		httpCli: &http.Client{
 			Timeout:   cfg.HTTPTimeout,
 			Transport: transport,
@@ -121,15 +154,75 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}, nil
 }
 
-// Endpoints exposes the ordered endpoint manager (useful for inspection and testing).
+// Endpoints exposes the ordered endpoint manager.
 func (c *Client) Endpoints() *EndpointManager {
 	return c.endpoints
 }
 
-// Send queues an uplink envelope for delivery (WS immediate queue, HTTP POST /api/agent/report).
+// ServerID returns the current server_id (may be updated by register_ack).
+func (c *Client) ServerID() int64 {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.serverID
+}
+
+// ConfigVersion returns the current tracked config version.
+func (c *Client) ConfigVersion() int64 {
+	if c.cfg.ConfigVersionFn != nil {
+		return c.cfg.ConfigVersionFn()
+	}
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.configVersion
+}
+
+// SetConfigVersion updates the locally stored config version.
+func (c *Client) SetConfigVersion(v int64) {
+	c.cfgMu.Lock()
+	c.configVersion = v
+	c.cfgMu.Unlock()
+}
+
+func (c *Client) applyDynamicAck(info RegisterAckInfo) {
+	c.cfgMu.Lock()
+	if info.ServerID > 0 {
+		c.serverID = info.ServerID
+	}
+	if info.Role != "" {
+		c.role = info.Role
+	}
+	if info.AgentDomain != "" {
+		c.agentDomain = info.AgentDomain
+	}
+	if info.HeartbeatIntervalSec > 0 {
+		c.hbInterval = time.Duration(info.HeartbeatIntervalSec) * time.Second
+	}
+	if info.StatsIntervalSec > 0 {
+		c.statsInterval = time.Duration(info.StatsIntervalSec) * time.Second
+	}
+	if info.PullIntervalSec > 0 {
+		c.pullInterval = time.Duration(info.PullIntervalSec) * time.Second
+	}
+	masterURL := c.masterURL
+	agentDomain := c.agentDomain
+	backups := info.BackupMasterURLs
+	c.cfgMu.Unlock()
+
+	if info.AgentDomain != "" || len(backups) > 0 {
+		if len(backups) == 0 {
+			backups = c.cfg.BackupMasterURLs
+		}
+		c.endpoints.Update(masterURL, agentDomain, backups)
+	}
+	if c.cfg.OnRegisterAck != nil {
+		c.cfg.OnRegisterAck(info)
+	}
+}
+
+// Send queues an uplink envelope for delivery (WS immediate queue, HTTP /api/agent/report, Pull /api/agent/pull-report).
 func (c *Client) Send(ctx context.Context, env protocol.Envelope) error {
-	if env.ServerID == "" {
-		env.ServerID = c.cfg.ServerID
+	if env.ServerID == 0 {
+		env.ServerID = c.ServerID()
 	}
 	if env.Seq == 0 {
 		env.Seq = c.seq.Add(1)
@@ -149,7 +242,11 @@ func (c *Client) Send(ctx context.Context, env protocol.Envelope) error {
 			return ctx.Err()
 		}
 	}
-	return c.postEnvelope(ctx, c.endpoints.Current(), "/api/agent/report", env)
+	reportPath := "/api/agent/report"
+	if c.cfg.Mode == "pull" {
+		reportPath = "/api/agent/pull-report"
+	}
+	return c.postEnvelope(ctx, c.endpoints.Current(), reportPath, env)
 }
 
 // Run blocks until ctx is cancelled, continuously maintaining the configured control mode.
@@ -176,23 +273,30 @@ func (c *Client) buildRegisterEnvelope() (protocol.Envelope, error) {
 	host, _ := os.Hostname()
 	xrayMode := c.cfg.XrayMode
 	if c.cfg.XrayStatusFn != nil {
-		m, _, _ := c.cfg.XrayStatusFn()
+		m, _, _, _ := c.cfg.XrayStatusFn()
 		if m != "" {
 			xrayMode = m
 		}
 	}
+	c.cfgMu.RLock()
+	role := c.role
+	serverID := c.serverID
+	c.cfgMu.RUnlock()
+
 	id, err := protocol.GenerateNonce()
 	if err != nil {
 		return protocol.Envelope{}, err
 	}
-	return protocol.NewEnvelope(id, protocol.TypeAgentRegister, c.cfg.ServerID, c.seq.Add(1), "", protocol.AgentRegisterPayload{
-		Version:      c.cfg.Version,
-		Role:         c.cfg.Role,
-		XrayMode:     xrayMode,
-		Hostname:     host,
-		OS:           runtime.GOOS,
-		Arch:         runtime.GOARCH,
-		Capabilities: c.cfg.Capabilities,
+	return protocol.NewEnvelope(id, protocol.TypeAgentRegister, serverID, c.seq.Add(1), "", protocol.AgentRegisterPayload{
+		AgentVersion:  c.cfg.Version,
+		Role:          role,
+		XrayMode:      xrayMode,
+		XrayVersion:   c.cfg.XrayVersion,
+		OS:            runtime.GOOS,
+		Arch:          runtime.GOARCH,
+		Hostname:      host,
+		Capabilities:  c.cfg.Capabilities,
+		ConfigVersion: c.ConfigVersion(),
 	})
 }
 
@@ -203,20 +307,29 @@ func (c *Client) buildHeartbeatEnvelope() (protocol.Envelope, error) {
 	}
 	mode := c.cfg.XrayMode
 	var running bool
-	var activeConns int64
+	var activeConns, onlineUsers int
 	if c.cfg.XrayStatusFn != nil {
-		mode, running, activeConns = c.cfg.XrayStatusFn()
+		mode, running, activeConns, onlineUsers = c.cfg.XrayStatusFn()
 	}
 	id, err := protocol.GenerateNonce()
 	if err != nil {
 		return protocol.Envelope{}, err
 	}
-	return protocol.NewEnvelope(id, protocol.TypeAgentHeartbeat, c.cfg.ServerID, c.seq.Add(1), "", protocol.AgentHeartbeatPayload{
-		Role:        c.cfg.Role,
-		XrayMode:    mode,
-		XrayRunning: running,
-		ActiveConns: activeConns,
-		Metrics:     metrics,
+	return protocol.NewEnvelope(id, protocol.TypeAgentHeartbeat, c.ServerID(), c.seq.Add(1), "", protocol.AgentHeartbeatPayload{
+		UptimeSec:     int64(metrics.UptimeSec),
+		CPUPct:        metrics.CPUPercent,
+		MemUsed:       metrics.MemUsedB,
+		MemTotal:      metrics.MemTotalB,
+		DiskUsed:      metrics.DiskUsedB,
+		DiskTotal:     metrics.DiskTotalB,
+		Load1:         metrics.Load1,
+		NICRxBytes:    metrics.NetRxBytes,
+		NICTxBytes:    metrics.NetTxBytes,
+		XrayRunning:   running,
+		XrayMode:      mode,
+		ConfigVersion: c.ConfigVersion(),
+		ActiveConns:   activeConns,
+		OnlineUsers:   onlineUsers,
 	})
 }
 
@@ -312,11 +425,15 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 
 	errCh := make(chan error, 2)
 
-	// Writer goroutine: handles heartbeats, stats reports, and queued envelopes.
+	c.cfgMu.RLock()
+	hbDur := c.hbInterval
+	stDur := c.statsInterval
+	c.cfgMu.RUnlock()
+
 	go func() {
-		hbTicker := time.NewTicker(c.cfg.HeartbeatInterval)
+		hbTicker := time.NewTicker(hbDur)
 		defer hbTicker.Stop()
-		stTicker := time.NewTicker(c.cfg.StatsInterval)
+		stTicker := time.NewTicker(stDur)
 		defer stTicker.Stop()
 		for {
 			select {
@@ -345,7 +462,7 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 					continue
 				}
 				id, _ := protocol.GenerateNonce()
-				env, err := protocol.NewEnvelope(id, protocol.TypeStatsReport, c.cfg.ServerID, c.seq.Add(1), "", payload)
+				env, err := protocol.NewEnvelope(id, protocol.TypeStatsReport, c.ServerID(), c.seq.Add(1), "", payload)
 				if err == nil {
 					if err := writeEnv(env); err != nil {
 						errCh <- err
@@ -356,7 +473,6 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 		}
 	}()
 
-	// Reader goroutine: dispatches downlink envelopes to CommandHandler.
 	go func() {
 		for {
 			var env protocol.Envelope
@@ -365,10 +481,29 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 				return
 			}
 			if env.Type == protocol.TypeAgentRegisterAck {
-				if ack, err := protocol.DecodePayload[protocol.AgentRegisterAckPayload](env); err == nil && !ack.Accepted {
+				ack, err := protocol.DecodePayload[protocol.AgentRegisterAckPayload](env)
+				if err != nil {
+					errCh <- fmt.Errorf("invalid register_ack: %w", err)
+					return
+				}
+				if ack.Accepted != nil && !*ack.Accepted {
 					errCh <- fmt.Errorf("registration rejected: %s", ack.Message)
 					return
 				}
+				c.applyDynamicAck(RegisterAckInfo{
+					ServerID:             ack.ServerID,
+					Role:                 ack.Role,
+					CommMode:             ack.CommMode,
+					XrayMode:             ack.XrayMode,
+					AgentDomain:          ack.AgentDomain,
+					BackupMasterURLs:     ack.BackupMasterURLs,
+					ConfigVersion:        ack.ConfigVersion,
+					HeartbeatIntervalSec: ack.HeartbeatIntervalSec,
+					StatsIntervalSec:     ack.StatsIntervalSec,
+					PullIntervalSec:      ack.PullIntervalSec,
+					TrafficLimitBytes:    ack.TrafficLimitBytes,
+					NeedConfigSync:       ack.NeedConfigSync,
+				})
 				continue
 			}
 			if c.cfg.Handler != nil {
@@ -377,21 +512,7 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 					c.reportErr(fmt.Errorf("handle %s: %w", env.Type, err))
 				}
 				if reply != nil {
-					if reply.ReplyTo == "" {
-						reply.ReplyTo = env.ID
-					}
-					if reply.ServerID == "" {
-						reply.ServerID = c.cfg.ServerID
-					}
-					if reply.Seq == 0 {
-						reply.Seq = c.seq.Add(1)
-					}
-					if reply.ID == "" {
-						reply.ID, _ = protocol.GenerateNonce()
-					}
-					if reply.Timestamp == 0 {
-						reply.Timestamp = time.Now().UTC().Unix()
-					}
+					c.fillReplyMeta(reply, env.ID)
 					if err := writeEnv(*reply); err != nil {
 						errCh <- err
 						return
@@ -410,13 +531,35 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 	}
 }
 
+func (c *Client) fillReplyMeta(reply *protocol.Envelope, replyTo string) {
+	if reply.ReplyTo == "" {
+		reply.ReplyTo = replyTo
+	}
+	if reply.ServerID == 0 {
+		reply.ServerID = c.ServerID()
+	}
+	if reply.Seq == 0 {
+		reply.Seq = c.seq.Add(1)
+	}
+	if reply.ID == "" {
+		reply.ID, _ = protocol.GenerateNonce()
+	}
+	if reply.Timestamp == 0 {
+		reply.Timestamp = time.Now().UTC().Unix()
+	}
+}
+
 func (c *Client) runHTTPLoop(ctx context.Context) error {
-	hbTicker := time.NewTicker(c.cfg.HeartbeatInterval)
+	c.cfgMu.RLock()
+	hbDur := c.hbInterval
+	stDur := c.statsInterval
+	c.cfgMu.RUnlock()
+
+	hbTicker := time.NewTicker(hbDur)
 	defer hbTicker.Stop()
-	stTicker := time.NewTicker(c.cfg.StatsInterval)
+	stTicker := time.NewTicker(stDur)
 	defer stTicker.Stop()
 
-	// Run one immediate heartbeat/command cycle on startup.
 	if err := c.httpTick(ctx); err != nil {
 		c.reportErr(err)
 	}
@@ -430,25 +573,29 @@ func (c *Client) runHTTPLoop(ctx context.Context) error {
 				c.reportErr(err)
 			}
 		case <-stTicker.C:
-			if c.cfg.StatsProvider == nil {
-				continue
-			}
-			payload := c.cfg.StatsProvider()
-			if payload == nil {
-				continue
-			}
-			id, _ := protocol.GenerateNonce()
-			env, err := protocol.NewEnvelope(id, protocol.TypeStatsReport, c.cfg.ServerID, c.seq.Add(1), "", payload)
-			if err != nil {
-				continue
-			}
-			if err := c.postEnvelope(ctx, c.endpoints.Current(), "/api/agent/report", env); err != nil {
-				c.endpoints.RecordFailure()
-				c.reportErr(err)
-			} else {
-				c.endpoints.RecordSuccess()
-			}
+			c.pushStats(ctx, "/api/agent/report")
 		}
+	}
+}
+
+func (c *Client) pushStats(ctx context.Context, path string) {
+	if c.cfg.StatsProvider == nil {
+		return
+	}
+	payload := c.cfg.StatsProvider()
+	if payload == nil {
+		return
+	}
+	id, _ := protocol.GenerateNonce()
+	env, err := protocol.NewEnvelope(id, protocol.TypeStatsReport, c.ServerID(), c.seq.Add(1), "", payload)
+	if err != nil {
+		return
+	}
+	if err := c.postEnvelope(ctx, c.endpoints.Current(), path, env); err != nil {
+		c.endpoints.RecordFailure()
+		c.reportErr(err)
+	} else {
+		c.endpoints.RecordSuccess()
 	}
 }
 
@@ -480,12 +627,7 @@ func (c *Client) httpTick(ctx context.Context) error {
 			c.reportErr(fmt.Errorf("handle %s: %w", cmd.Type, err))
 		}
 		if reply != nil {
-			if reply.ReplyTo == "" {
-				reply.ReplyTo = cmd.ID
-			}
-			if reply.ServerID == "" {
-				reply.ServerID = c.cfg.ServerID
-			}
+			c.fillReplyMeta(reply, cmd.ID)
 			if err := c.postEnvelope(ctx, endpoint, "/api/agent/report", *reply); err != nil {
 				c.reportErr(err)
 			}
@@ -494,9 +636,33 @@ func (c *Client) httpTick(ctx context.Context) error {
 	return nil
 }
 
+// PullConfigResponse matches Master GET /api/agent/config?version=<v> response.
+type PullConfigResponse struct {
+	UpToDate             bool                           `json:"up_to_date"`
+	Version              int64                          `json:"version"`
+	Role                 string                         `json:"role,omitempty"`
+	XrayMode             string                         `json:"xray_mode,omitempty"`
+	AgentDomain          string                         `json:"agent_domain,omitempty"`
+	BackupMasterURLs     []string                       `json:"backup_master_urls,omitempty"`
+	HeartbeatIntervalSec int                            `json:"heartbeat_interval_sec,omitempty"`
+	StatsIntervalSec     int                            `json:"stats_interval_sec,omitempty"`
+	PullIntervalSec      int                            `json:"pull_interval_sec,omitempty"`
+	Config               json.RawMessage                `json:"config,omitempty"`
+	ConfigJSON           json.RawMessage                `json:"config_json,omitempty"`
+	RateLimits           *protocol.RateLimitPushPayload `json:"rate_limits,omitempty"`
+	PendingCommands      []protocol.Envelope            `json:"pending_commands,omitempty"`
+}
+
 func (c *Client) runPullLoop(ctx context.Context) error {
-	ticker := time.NewTicker(c.cfg.PullInterval)
+	c.cfgMu.RLock()
+	pullDur := c.pullInterval
+	stDur := c.statsInterval
+	c.cfgMu.RUnlock()
+
+	ticker := time.NewTicker(pullDur)
 	defer ticker.Stop()
+	stTicker := time.NewTicker(stDur)
+	defer stTicker.Stop()
 
 	if err := c.pullOnce(ctx); err != nil {
 		c.reportErr(err)
@@ -510,32 +676,26 @@ func (c *Client) runPullLoop(ctx context.Context) error {
 			if err := c.pullOnce(ctx); err != nil {
 				c.reportErr(err)
 			}
+		case <-stTicker.C:
+			c.pushStats(ctx, "/api/agent/pull-report")
 		}
 	}
 }
 
-// PullResponse mirrors the JSON payload returned by GET /api/agent/config in pull mode.
-type PullResponse struct {
-	Version    string                     `json:"version"`
-	ConfigJSON json.RawMessage            `json:"config_json,omitempty"`
-	RateLimits *protocol.RateLimitPushPayload `json:"rate_limits,omitempty"`
-}
-
 func (c *Client) pullOnce(ctx context.Context) error {
-	const path = "/api/agent/config"
+	const signPath = "/api/agent/config"
+	const reportPath = "/api/agent/pull-report"
 	endpoint := c.endpoints.Current()
-	headers, err := protocol.SignRequest(c.cfg.Secret, c.cfg.Token, http.MethodGet, path, nil, time.Now(), "")
+	ver := c.ConfigVersion()
+	reqURL := endpoint + signPath + "?version=" + strconv.FormatInt(ver, 10)
+
+	// Sign canonical path without query string to match Master r.URL.Path.
+	headers, err := protocol.SignRequest(c.cfg.Secret, c.cfg.Token, http.MethodGet, signPath, nil, time.Now(), "")
 	if err != nil {
 		return err
 	}
-	c.lastMu.Lock()
-	etag := c.etag
-	c.lastMu.Unlock()
-	if etag != "" {
-		headers.Set("If-None-Match", etag)
-	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return err
 	}
@@ -564,39 +724,72 @@ func (c *Client) pullOnce(ctx context.Context) error {
 	}
 	c.endpoints.RecordSuccess()
 
-	if newTag := resp.Header.Get("ETag"); newTag != "" {
-		c.lastMu.Lock()
-		c.etag = newTag
-		c.lastMu.Unlock()
+	var pr PullConfigResponse
+	if err := json.Unmarshal(body, &pr); err != nil {
+		return fmt.Errorf("decode pull response: %w", err)
 	}
+	c.applyDynamicAck(RegisterAckInfo{
+		Role:                 pr.Role,
+		XrayMode:             pr.XrayMode,
+		AgentDomain:          pr.AgentDomain,
+		BackupMasterURLs:     pr.BackupMasterURLs,
+		ConfigVersion:        pr.Version,
+		HeartbeatIntervalSec: pr.HeartbeatIntervalSec,
+		StatsIntervalSec:     pr.StatsIntervalSec,
+		PullIntervalSec:      pr.PullIntervalSec,
+	})
 
 	if c.cfg.Handler == nil {
 		return nil
 	}
-	var pr PullResponse
-	if err := json.Unmarshal(body, &pr); err != nil {
-		return fmt.Errorf("decode pull response: %w", err)
+
+	fullCfg := pr.Config
+	if len(fullCfg) == 0 {
+		fullCfg = pr.ConfigJSON
 	}
-	if len(pr.ConfigJSON) > 0 {
+	if !pr.UpToDate && len(fullCfg) > 0 {
 		id, _ := protocol.GenerateNonce()
-		env, err := protocol.NewEnvelope(id, protocol.TypeXrayConfigSync, c.cfg.ServerID, c.seq.Add(1), "", protocol.XrayConfigSyncPayload{
+		env, err := protocol.NewEnvelope(id, protocol.TypeXrayConfigSync, c.ServerID(), c.seq.Add(1), "", protocol.XrayConfigSyncPayload{
 			Mode:       "full",
-			Version:    pr.Version,
-			ConfigJSON: pr.ConfigJSON,
+			Version:    protocol.FlexInt64(pr.Version),
+			FullConfig: fullCfg,
 		})
 		if err == nil {
-			if _, err := c.cfg.Handler(ctx, env); err != nil {
-				c.reportErr(err)
+			reply, herr := c.cfg.Handler(ctx, env)
+			if herr != nil {
+				c.reportErr(herr)
+			}
+			if pr.Version > 0 {
+				c.SetConfigVersion(pr.Version)
+			}
+			if reply != nil {
+				c.fillReplyMeta(reply, env.ID)
+				_ = c.postEnvelope(ctx, endpoint, reportPath, *reply)
 			}
 		}
 	}
 	if pr.RateLimits != nil {
 		id, _ := protocol.GenerateNonce()
-		env, err := protocol.NewEnvelope(id, protocol.TypeRateLimitPush, c.cfg.ServerID, c.seq.Add(1), "", pr.RateLimits)
+		env, err := protocol.NewEnvelope(id, protocol.TypeRateLimitPush, c.ServerID(), c.seq.Add(1), "", pr.RateLimits)
 		if err == nil {
-			if _, err := c.cfg.Handler(ctx, env); err != nil {
-				c.reportErr(err)
+			reply, herr := c.cfg.Handler(ctx, env)
+			if herr != nil {
+				c.reportErr(herr)
 			}
+			if reply != nil {
+				c.fillReplyMeta(reply, env.ID)
+				_ = c.postEnvelope(ctx, endpoint, reportPath, *reply)
+			}
+		}
+	}
+	for _, cmd := range pr.PendingCommands {
+		reply, herr := c.cfg.Handler(ctx, cmd)
+		if herr != nil {
+			c.reportErr(herr)
+		}
+		if reply != nil {
+			c.fillReplyMeta(reply, cmd.ID)
+			_ = c.postEnvelope(ctx, endpoint, reportPath, *reply)
 		}
 	}
 	return nil
@@ -658,12 +851,23 @@ func (c *Client) getCommands(ctx context.Context, endpoint string) ([]protocol.E
 	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(body)) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
 		return nil, nil
 	}
+	// Support both {"commands": [...]} (Master wire format) and bare [...].
+	if trimmed[0] == '{' {
+		var wrapper struct {
+			Commands []protocol.Envelope `json:"commands"`
+		}
+		if err := json.Unmarshal(trimmed, &wrapper); err != nil {
+			return nil, fmt.Errorf("decode commands object: %w", err)
+		}
+		return wrapper.Commands, nil
+	}
 	var cmds []protocol.Envelope
-	if err := json.Unmarshal(body, &cmds); err != nil {
-		return nil, fmt.Errorf("decode commands: %w", err)
+	if err := json.Unmarshal(trimmed, &cmds); err != nil {
+		return nil, fmt.Errorf("decode commands array: %w", err)
 	}
 	return cmds, nil
 }

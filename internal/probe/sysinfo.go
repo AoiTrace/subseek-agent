@@ -20,6 +20,9 @@ type cpuSample struct {
 type Collector struct {
 	mu      sync.Mutex
 	prevCPU *cpuSample
+	hasNIC  bool
+	prevRx  uint64
+	prevTx  uint64
 }
 
 // NewCollector creates a system metrics collector.
@@ -73,6 +76,19 @@ func (c *Collector) Collect() protocol.SystemMetrics {
 
 	if data, err := os.ReadFile("/proc/net/dev"); err == nil {
 		m.NetRxBytes, m.NetTxBytes = ParseProcNetDev(string(data))
+		c.mu.Lock()
+		if c.hasNIC {
+			if m.NetRxBytes >= c.prevRx {
+				m.NICDeltaRx = int64(m.NetRxBytes - c.prevRx)
+			}
+			if m.NetTxBytes >= c.prevTx {
+				m.NICDeltaTx = int64(m.NetTxBytes - c.prevTx)
+			}
+		}
+		c.prevRx = m.NetRxBytes
+		c.prevTx = m.NetTxBytes
+		c.hasNIC = true
+		c.mu.Unlock()
 	}
 
 	var st syscall.Statfs_t

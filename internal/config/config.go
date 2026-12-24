@@ -16,7 +16,7 @@ import (
 
 // Config defines all runtime options for subseek-agent (YAML or JSON).
 type Config struct {
-	ServerID              string   `yaml:"server_id" json:"server_id"`
+	ServerID              int64    `yaml:"server_id" json:"server_id"`
 	Token                 string   `yaml:"token" json:"token"`
 	Secret                string   `yaml:"secret" json:"secret"`
 	Role                  string   `yaml:"role" json:"role"` // full | monitor_only | lite_landing
@@ -99,7 +99,11 @@ func (c *Config) ApplyEnv() {
 			*dst = v
 		}
 	}
-	setStr(&c.ServerID, "SUBSEEK_AGENT_SERVER_ID")
+	if v := os.Getenv("SUBSEEK_AGENT_SERVER_ID"); v != "" {
+		if id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			c.ServerID = id
+		}
+	}
 	setStr(&c.Token, "SUBSEEK_AGENT_TOKEN")
 	setStr(&c.Secret, "SUBSEEK_AGENT_SECRET")
 	setStr(&c.Role, "SUBSEEK_AGENT_ROLE")
@@ -207,11 +211,11 @@ func SaveAtomic(path string, cfg *Config) error {
 // CheckRoleGuard verifies whether the configured server role allows an action.
 func CheckRoleGuard(role, action string) error {
 	switch action {
-	case "xray.mode.switch", "xray.config.sync", "xray.start", "xray.install", "xray.restart":
+	case "xray.mode.switch", "xray.config.sync", "xray.start", "xray.stop", "xray.install", "xray.restart", "xray.uninstall":
 		if !protocol.AllowsXray(role) {
 			return fmt.Errorf("action %q is forbidden for role %q", action, role)
 		}
-	case "nginx.deploy", "nginx.reload":
+	case "nginx.deploy", "nginx.install", "nginx.reload":
 		if !protocol.AllowsNginx(role) {
 			return fmt.Errorf("action %q is forbidden for role %q", action, role)
 		}

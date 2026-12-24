@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,6 +26,9 @@ import (
 var Version = "0.1.0-dev"
 
 type agentRuntime struct {
+	mu          sync.Mutex
+	windowStart time.Time
+
 	cfg       *config.Config
 	registry  *limiter.Registry
 	xrayCtrl  *xray.Controller
@@ -48,24 +52,37 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 		Version:         Version,
 		Role:            cfg.Role,
 		XrayServiceName: cfg.XrayServiceName,
+		XrayBinaryPath:  cfg.XrayBinary,
+		GeoDataDir:      cfg.GeoDataDir,
+		GeoIPURL:        cfg.GeoIPURL,
+		GeoSiteURL:      cfg.GeoSiteURL,
 		NginxBin:        cfg.NginxBin,
+		XrayCtrl:        xrayCtrl,
 	}
 	return &agentRuntime{
-		cfg:       cfg,
-		registry:  reg,
-		xrayCtrl:  xrayCtrl,
-		nginxDep:  nginxDep,
-		fwdMgr:    fwdMgr,
-		prober:    prober,
-		collector: collector,
-		opsExec:   opsExec,
+		windowStart: time.Now().UTC(),
+		cfg:         cfg,
+		registry:    reg,
+		xrayCtrl:    xrayCtrl,
+		nginxDep:    nginxDep,
+		fwdMgr:      fwdMgr,
+		prober:      prober,
+		collector:   collector,
+		opsExec:     opsExec,
 	}
+}
+
+func (a *agentRuntime) serverID() int64 {
+	if a.client != nil {
+		return a.client.ServerID()
+	}
+	return a.cfg.ServerID
 }
 
 func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope) (*protocol.Envelope, error) {
 	reply := func(msgType string, payload any) (*protocol.Envelope, error) {
 		id, _ := protocol.GenerateNonce()
-		out, err := protocol.NewEnvelope(id, msgType, a.cfg.ServerID, 0, env.ID, payload)
+		out, err := protocol.NewEnvelope(id, msgType, a.serverID(), 0, env.ID, payload)
 		if err != nil {
 			return nil, err
 		}
@@ -95,7 +112,11 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		if err != nil {
 			return reply(protocol.TypeXrayConfigSyncResult, protocol.XrayConfigSyncResultPayload{OK: false, Error: err.Error()})
 		}
-		return reply(protocol.TypeXrayConfigSyncResult, a.xrayCtrl.SyncConfig(ctx, req))
+		res := a.xrayCtrl.SyncConfig(ctx, req)
+		if res.OK && res.Version > 0 && a.client != nil {
+			a.client.SetConfigVersion(res.Version)
+		}
+		return reply(protocol.TypeXrayConfigSyncResult, res)
 
 	case protocol.TypeXrayInboundsScan:
 		req, err := protocol.DecodePayload[protocol.XrayInboundsScanPayload](env)
@@ -109,8 +130,8 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		if err != nil {
 			return reply(protocol.TypeRateLimitAck, protocol.RateLimitAckPayload{OK: false, Error: err.Error()})
 		}
-		applied := a.registry.ApplyPolicies(req.ReplaceAll, req.Policies, req.Remove)
-		return reply(protocol.TypeRateLimitAck, protocol.RateLimitAckPayload{OK: true, Applied: applied})
+		applied := a.registry.ApplyPolicies(req.ReplaceAll, req.EffectiveUsers(), req.EffectiveRemove())
+		return reply(protocol.TypeRateLimitAck, protocol.RateLimitAckPayload{OK: true, Version: req.Version, Applied: applied})
 
 	case protocol.TypeRealityProbe:
 		req, err := protocol.DecodePayload[protocol.RealityProbePayload](env)
@@ -140,14 +161,14 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 	case protocol.TypeOpsExec:
 		req, err := protocol.DecodePayload[protocol.OpsExecPayload](env)
 		if err != nil {
-			return reply(protocol.TypeOpsStream, protocol.OpsStreamPayload{Done: true, ExitCode: 1, Error: err.Error()})
+			return reply(protocol.TypeOpsStream, protocol.OpsStreamPayload{Seq: 1, Stream: "status", Done: true, ExitCode: 1, Error: err.Error()})
 		}
 		a.opsExec.Execute(ctx, req, func(chunk protocol.OpsStreamPayload) {
 			if a.client == nil {
 				return
 			}
 			id, _ := protocol.GenerateNonce()
-			if streamEnv, serr := protocol.NewEnvelope(id, protocol.TypeOpsStream, a.cfg.ServerID, 0, env.ID, chunk); serr == nil {
+			if streamEnv, serr := protocol.NewEnvelope(id, protocol.TypeOpsStream, a.serverID(), 0, env.ID, chunk); serr == nil {
 				_ = a.client.Send(ctx, streamEnv)
 			}
 		})
@@ -167,41 +188,75 @@ func (a *agentRuntime) capabilities() []string {
 }
 
 func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
-	now := time.Now()
-	users := a.registry.SnapshotAndReset(now)
+	now := time.Now().UTC()
+	a.mu.Lock()
+	winStart := a.windowStart.Unix()
+	a.windowStart = now
+	a.mu.Unlock()
+
+	userDeltas := a.registry.SnapshotAndReset(now)
+	var inboundDeltas []protocol.InboundTrafficDelta
+
 	if a.xrayCtrl.Mode() == xray.ModeEmbedded && a.xrayCtrl.Embedded().IsRunning() {
-		traffic, online := a.xrayCtrl.Embedded().ReadStats(true)
-		idx := make(map[string]int, len(users))
-		for i := range users {
-			idx[users[i].Email] = i
+		traffic, inbTraffic, online := a.xrayCtrl.Embedded().ReadAllStats(true)
+		idx := make(map[string]int, len(userDeltas))
+		for i := range userDeltas {
+			idx[userDeltas[i].Email] = i
 		}
 		for email, td := range traffic {
 			i, ok := idx[email]
 			if !ok {
-				users = append(users, protocol.UserTrafficDelta{Email: email, UpBytes: td[0], DownBytes: td[1]})
-				idx[email] = len(users) - 1
+				userDeltas = append(userDeltas, protocol.UserTrafficDelta{Email: email, UpBytes: td[0], DownBytes: td[1]})
+				idx[email] = len(userDeltas) - 1
 				continue
 			}
-			if td[0] > users[i].UpBytes {
-				users[i].UpBytes = td[0]
+			if td[0] > userDeltas[i].UpBytes {
+				userDeltas[i].UpBytes = td[0]
 			}
-			if td[1] > users[i].DownBytes {
-				users[i].DownBytes = td[1]
+			if td[1] > userDeltas[i].DownBytes {
+				userDeltas[i].DownBytes = td[1]
 			}
 		}
 		for email, ips := range online {
-			if i, ok := idx[email]; ok && len(users[i].OnlineIPs) == 0 {
-				for _, ip := range ips {
-					users[i].OnlineIPs = append(users[i].OnlineIPs, protocol.OnlineIPInfo{IP: ip, ConnCount: 1, FirstSeenAt: now.Unix()})
-				}
+			if i, ok := idx[email]; ok && len(userDeltas[i].OnlineIPs) == 0 {
+				userDeltas[i].OnlineIPs = append([]string(nil), ips...)
 			}
 		}
+		if len(inbTraffic) > 0 {
+			inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(inbTraffic))
+			for tag, td := range inbTraffic {
+				inboundDeltas = append(inboundDeltas, protocol.InboundTrafficDelta{
+					Tag:       tag,
+					UpBytes:   td[0],
+					DownBytes: td[1],
+				})
+			}
+		}
+	} else if a.xrayCtrl.Mode() == xray.ModeExternal && a.xrayCtrl.External() != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if inbTraffic, err := a.xrayCtrl.External().QueryInboundStats(ctx, true); err == nil && len(inbTraffic) > 0 {
+			inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(inbTraffic))
+			for tag, td := range inbTraffic {
+				inboundDeltas = append(inboundDeltas, protocol.InboundTrafficDelta{
+					Tag:       tag,
+					UpBytes:   td[0],
+					DownBytes: td[1],
+				})
+			}
+		}
+		cancel()
 	}
+
 	metrics := a.collector.Collect()
 	return &protocol.StatsReportPayload{
-		WindowSec: int64(a.cfg.StatsIntervalSec),
-		Users:     users,
-		Metrics:   &metrics,
+		WindowStart:   winStart,
+		WindowEnd:     now.Unix(),
+		UserDeltas:    userDeltas,
+		InboundDeltas: inboundDeltas,
+		NICDelta: protocol.NICDelta{
+			Rx: metrics.NICDeltaRx,
+			Tx: metrics.NICDeltaTx,
+		},
 	}
 }
 
@@ -292,6 +347,7 @@ func run(args []string) error {
 		AgentDomain:           cfg.AgentDomain,
 		BackupMasterURLs:      cfg.BackupMasterURLs,
 		XrayMode:              cfg.XrayMode,
+		XrayVersion:           "embedded-mmwx",
 		HeartbeatInterval:     time.Duration(cfg.HeartbeatIntervalSec) * time.Second,
 		StatsInterval:         time.Duration(cfg.StatsIntervalSec) * time.Second,
 		PullInterval:          time.Duration(cfg.PullIntervalSec) * time.Second,
@@ -299,8 +355,18 @@ func run(args []string) error {
 		Capabilities:          rt.capabilities(),
 		MetricsProvider:       rt.collector.Collect,
 		StatsProvider:         rt.buildStatsReport,
-		XrayStatusFn: func() (string, bool, int64) {
+		XrayStatusFn: func() (string, bool, int, int) {
 			return rt.xrayCtrl.Status(ctx)
+		},
+		ConfigVersionFn: rt.xrayCtrl.ConfigVersion,
+		OnRegisterAck: func(info control.RegisterAckInfo) {
+			if info.ServerID > 0 {
+				rt.cfg.ServerID = info.ServerID
+			}
+			if info.Role != "" {
+				rt.cfg.Role = info.Role
+				rt.opsExec.Role = info.Role
+			}
 		},
 		Handler: rt.handleCommand,
 		OnError: func(err error) {
@@ -312,7 +378,6 @@ func run(args []string) error {
 	}
 	rt.client = cli
 
-	// If starting in full role with an existing embedded xray config on disk, load it immediately.
 	if protocol.AllowsXray(cfg.Role) && cfg.XrayMode == xray.ModeEmbedded && cfg.XrayConfigPath != "" {
 		if raw, rerr := os.ReadFile(cfg.XrayConfigPath); rerr == nil && len(raw) > 0 {
 			if serr := rt.xrayCtrl.Embedded().StartJSON(raw); serr != nil {
@@ -321,7 +386,7 @@ func run(args []string) error {
 		}
 	}
 
-	log.Printf("subseek-agent %s starting (role=%s mode=%s xray=%s)", Version, cfg.Role, cfg.Mode, cfg.XrayMode)
+	log.Printf("subseek-agent %s starting (server_id=%d role=%s mode=%s xray=%s)", Version, cfg.ServerID, cfg.Role, cfg.Mode, cfg.XrayMode)
 	if err := cli.Run(ctx); err != nil && ctx.Err() == nil {
 		return err
 	}

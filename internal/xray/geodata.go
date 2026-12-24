@@ -1,17 +1,13 @@
 package xray
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
+
+	"github.com/AoiTrace/subseek-agent/internal/netguard"
 )
 
 const (
@@ -46,8 +42,13 @@ func ValidateGeoDataFile(path string) error {
 }
 
 // EnsureGeoData checks geoip.dat and geosite.dat inside dir. If missing/invalid and
-// download is true, it fetches them atomically from the configured URLs.
+// download is true, it fetches them atomically with HTTPS + SSRF + 256MB size cap.
 func EnsureGeoData(ctx context.Context, dir, geoipURL, geositeURL string, download bool) error {
+	return EnsureGeoDataWithOptions(ctx, dir, geoipURL, geositeURL, download, false)
+}
+
+// EnsureGeoDataWithOptions exposes allowInsecure strictly for local httptest servers.
+func EnsureGeoDataWithOptions(ctx context.Context, dir, geoipURL, geositeURL string, download, allowInsecure bool) error {
 	if dir == "" {
 		return fmt.Errorf("geodata directory is empty")
 	}
@@ -71,56 +72,13 @@ func EnsureGeoData(ctx context.Context, dir, geoipURL, geositeURL string, downlo
 		if strings.TrimSpace(it.url) == "" {
 			return fmt.Errorf("geodata %s missing and no download URL configured", it.name)
 		}
-		if err := downloadAtomic(ctx, it.url, target, ""); err != nil {
+		if err := netguard.DownloadAtomic(ctx, it.url, target, "", netguard.MaxDownloadBytes, allowInsecure, 0o644); err != nil {
 			return fmt.Errorf("download %s: %w", it.name, err)
 		}
 		if err := ValidateGeoDataFile(target); err != nil {
 			_ = os.Remove(target)
 			return fmt.Errorf("downloaded %s invalid: %w", it.name, err)
 		}
-	}
-	return nil
-}
-
-func downloadAtomic(ctx context.Context, rawURL, dst, expectedSHA256 string) error {
-	cli := &http.Client{Timeout: 60 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := cli.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	tmp := dst + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, h), resp.Body); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if expectedSHA256 != "" {
-		got := hex.EncodeToString(h.Sum(nil))
-		if !bytes.EqualFold([]byte(got), []byte(strings.TrimSpace(expectedSHA256))) {
-			_ = os.Remove(tmp)
-			return fmt.Errorf("sha256 mismatch: got %s want %s", got, expectedSHA256)
-		}
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return err
 	}
 	return nil
 }

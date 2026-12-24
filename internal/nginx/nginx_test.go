@@ -113,3 +113,34 @@ func TestNginxDeployAndRollback(t *testing.T) {
 		t.Fatal("expected path traversal rejection")
 	}
 }
+
+func TestNginxDeployMasterFlatFields(t *testing.T) {
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "conf.d")
+	certDir := filepath.Join(dir, "ssl")
+	_ = os.MkdirAll(confDir, 0o755)
+	_ = os.MkdirAll(certDir, 0o755)
+	dep := NewDeployer(confDir, certDir, "nginx")
+	dep.RunCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return []byte("ok"), nil
+	}
+	res := dep.Deploy(context.Background(), protocol.NginxDeployPayload{
+		SiteID:        77,
+		Domain:        "app.example.com",
+		ConfigContent: "server { server_name app.example.com; }",
+		CertPEM:       "CERT-DATA",
+		KeyPEM:        "KEY-DATA",
+		PathCert:      filepath.Join(certDir, "app.pem"),
+		PathKey:       filepath.Join(certDir, "app.key"),
+		Reload:        true,
+	})
+	if !res.OK || res.SiteID != 77 {
+		t.Fatalf("unexpected flat deploy result: %+v", res)
+	}
+	if b, err := os.ReadFile(filepath.Join(confDir, "subseek-app.example.com.conf")); err != nil || !strings.Contains(string(b), "app.example.com") {
+		t.Fatalf("conf not written: %v %q", err, string(b))
+	}
+	if fi, err := os.Stat(filepath.Join(certDir, "app.key")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key mode wrong: %v %v", err, fi)
+	}
+}

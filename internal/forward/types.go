@@ -46,10 +46,7 @@ func ValidateRule(r protocol.ForwardRule) error {
 	if r.ListenPort < 1 || r.ListenPort > 65535 {
 		return fmt.Errorf("rule %s: invalid listen_port %d", r.ID, r.ListenPort)
 	}
-	endPort := r.ListenPortEnd
-	if endPort == 0 {
-		endPort = r.ListenPort
-	}
+	endPort := r.EffectiveListenPortEnd()
 	if endPort < r.ListenPort || endPort > 65535 {
 		return fmt.Errorf("rule %s: invalid listen_port_end %d", r.ID, r.ListenPortEnd)
 	}
@@ -81,7 +78,7 @@ func ValidateRule(r protocol.ForwardRule) error {
 	if r.SpeedLimitBPS < 0 {
 		return fmt.Errorf("rule %s: negative speed_limit_bps", r.ID)
 	}
-	pp := strings.ToLower(strings.TrimSpace(r.ProxyProtocol))
+	pp := strings.ToLower(strings.TrimSpace(string(r.ProxyProtocol)))
 	if pp != "" && pp != "v1" && pp != "v2" {
 		return fmt.Errorf("rule %s: invalid proxy_protocol %q", r.ID, r.ProxyProtocol)
 	}

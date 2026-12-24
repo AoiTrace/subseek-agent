@@ -2,6 +2,8 @@ package xray
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"context"
 	"encoding/json"
 	"errors"
@@ -271,7 +273,7 @@ func (m *EmbeddedManager) userManager(ctx context.Context, tag string) (proxy.Us
 
 // UpsertUser dynamically adds or replaces a user credential on an active inbound.
 func (m *EmbeddedManager) UpsertUser(ctx context.Context, cred wproto.UserCredential) error {
-	um, err := m.userManager(ctx, cred.Tag)
+	um, err := m.userManager(ctx, cred.EffectiveTag())
 	if err != nil {
 		return err
 	}
@@ -295,7 +297,7 @@ func (m *EmbeddedManager) RemoveUser(ctx context.Context, tag, email string) err
 }
 
 // ScanInbounds enumerates active inbound handlers and their users without locking hazards.
-func (m *EmbeddedManager) ScanInbounds(ctx context.Context) ([]wproto.ScannedInbound, error) {
+func (m *EmbeddedManager) ScanInbounds(ctx context.Context, includeUsers bool) ([]wproto.ScannedInbound, error) {
 	m.mu.Lock()
 	inst := m.instance
 	m.mu.Unlock()
@@ -321,27 +323,37 @@ func (m *EmbeddedManager) ScanInbounds(ctx context.Context) ([]wproto.ScannedInb
 						entry.Listen = recv.Listen.AsAddress().String()
 					}
 					if recv.PortList != nil && len(recv.PortList.Range) > 0 {
-						entry.Port = recv.PortList.Range[0].From
+						entry.Port = int(recv.PortList.Range[0].From)
 					}
 					if recv.StreamSettings != nil {
-						entry.Network = recv.StreamSettings.ProtocolName
+						entry.Transport = recv.StreamSettings.ProtocolName
 						if len(recv.StreamSettings.SecuritySettings) > 0 {
 							entry.Security = recv.StreamSettings.SecurityType
 						}
 					}
+					if entry.Transport == "" {
+						entry.Transport = "tcp"
+					}
 				}
 			}
 		}
-		if gi, ok := h.(proxy.GetInbound); ok {
-			if um, ok := gi.GetInbound().(proxy.UserManager); ok {
-				users := um.GetUsers(ctx)
-				entry.UserCount = len(users)
-				entry.Users = make([]wproto.ScannedUser, 0, len(users))
-				for _, u := range users {
-					entry.Users = append(entry.Users, wproto.ScannedUser{
-						Email: u.Email,
-						Level: u.Level,
-					})
+		if includeUsers {
+			if gi, ok := h.(proxy.GetInbound); ok {
+				if um, ok := gi.GetInbound().(proxy.UserManager); ok {
+					users := um.GetUsers(ctx)
+					entry.Users = make([]wproto.ScannedUser, 0, len(users))
+					for _, u := range users {
+						hash := ""
+						if u.Account != nil {
+							sum := sha256.Sum256([]byte(fmt.Sprintf("%T:%v", u.Account, u.Account)))
+							hash = hex.EncodeToString(sum[:])
+						}
+						entry.Users = append(entry.Users, wproto.ScannedUser{
+							Email:    u.Email,
+							UUIDHash: hash,
+							Level:    u.Level,
+						})
+					}
 				}
 			}
 		}
@@ -352,16 +364,17 @@ func (m *EmbeddedManager) ScanInbounds(ctx context.Context) ([]wproto.ScannedInb
 
 // ReadStats safely snapshots per-user traffic counters and online IP maps.
 // Strictly obeys Xray's OnlineMap/StatsManager read-lock rule: callbacks only copy values.
-func (m *EmbeddedManager) ReadStats(reset bool) (traffic map[string][2]int64, online map[string][]string) {
+// ReadAllStats safely snapshots user traffic, inbound traffic, and online IP maps.
+func (m *EmbeddedManager) ReadAllStats(reset bool) (userTraffic map[string][2]int64, inboundTraffic map[string][2]int64, online map[string][]string) {
 	m.mu.Lock()
 	inst := m.instance
 	m.mu.Unlock()
 	if inst == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	sm, ok := inst.GetFeature(stats.ManagerType()).(stats.Manager)
 	if !ok || sm == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	type kv struct {
@@ -370,7 +383,7 @@ func (m *EmbeddedManager) ReadStats(reset bool) (traffic map[string][2]int64, on
 	}
 	var counters []kv
 	sm.VisitCounters(func(name string, c stats.Counter) bool {
-		if !strings.HasPrefix(name, "user>>>") {
+		if !strings.HasPrefix(name, "user>>>") && !strings.HasPrefix(name, "inbound>>>") {
 			return true
 		}
 		var v int64
@@ -383,20 +396,24 @@ func (m *EmbeddedManager) ReadStats(reset bool) (traffic map[string][2]int64, on
 		return true
 	})
 
-	traffic = make(map[string][2]int64)
+	userTraffic = make(map[string][2]int64)
+	inboundTraffic = make(map[string][2]int64)
 	for _, item := range counters {
 		parts := strings.Split(item.name, ">>>")
 		if len(parts) != 4 || parts[2] != "traffic" {
 			continue
 		}
-		email := parts[1]
-		cur := traffic[email]
+		target := userTraffic
+		if parts[0] == "inbound" {
+			target = inboundTraffic
+		}
+		cur := target[parts[1]]
 		if parts[3] == "uplink" {
 			cur[0] = item.val
 		} else if parts[3] == "downlink" {
 			cur[1] = item.val
 		}
-		traffic[email] = cur
+		target[parts[1]] = cur
 	}
 
 	type omSnap struct {
@@ -418,9 +435,14 @@ func (m *EmbeddedManager) ReadStats(reset bool) (traffic map[string][2]int64, on
 		return true
 	})
 	online = make(map[string][]string, len(snaps))
-	for _, s := range snaps {
-		online[s.email] = s.ips
+	for _, sn := range snaps {
+		online[sn.email] = sn.ips
 	}
+	return userTraffic, inboundTraffic, online
+}
+
+func (m *EmbeddedManager) ReadStats(reset bool) (traffic map[string][2]int64, online map[string][]string) {
+	traffic, _, online = m.ReadAllStats(reset)
 	return traffic, online
 }
 

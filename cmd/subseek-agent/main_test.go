@@ -20,7 +20,7 @@ func TestRunCheckConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "agent.yaml")
 	cfg := `
-server_id: s-1
+server_id: 12
 token: tok-1
 secret: sec-1
 role: full
@@ -37,34 +37,33 @@ xray_mode: embedded
 	}
 }
 
-func TestRuntimeRoleGuardAndRateLimitDispatch(t *testing.T) {
+func TestRuntimeRoleGuardRateLimitAndStatsContract(t *testing.T) {
 	cfg := config.DefaultConfig()
-	cfg.ServerID = "s-1"
+	cfg.ServerID = 12
 	cfg.Role = protocol.RoleMonitorOnly
 	rt := newAgentRuntime(cfg)
 	defer rt.close()
 
-	// monitor_only must reject xray.mode.switch and nginx.deploy.
-	swEnv, _ := protocol.NewEnvelope("1", protocol.TypeXrayModeSwitch, "s-1", 1, "", protocol.XrayModeSwitchPayload{TargetMode: "embedded"})
+	swEnv, _ := protocol.NewEnvelope("1", protocol.TypeXrayModeSwitch, 12, 1, "", protocol.XrayModeSwitchPayload{TargetMode: "embedded"})
 	rep, err := rt.handleCommand(context.Background(), swEnv)
-	if err != nil || rep == nil {
-		t.Fatalf("expected reply envelope, got err=%v", err)
+	if err != nil || rep == nil || rep.ServerID != 12 {
+		t.Fatalf("expected reply envelope with server_id=12, got err=%v rep=%+v", err, rep)
 	}
 	swRes, _ := protocol.DecodePayload[protocol.XrayModeSwitchResultPayload](*rep)
 	if swRes.OK {
 		t.Fatal("expected monitor_only to reject xray.mode.switch")
 	}
 
-	ngEnv, _ := protocol.NewEnvelope("2", protocol.TypeNginxDeploy, "s-1", 2, "", protocol.NginxDeployPayload{Domain: "a.com"})
+	ngEnv, _ := protocol.NewEnvelope("2", protocol.TypeNginxDeploy, 12, 2, "", protocol.NginxDeployPayload{Domain: "a.com"})
 	nrep, _ := rt.handleCommand(context.Background(), ngEnv)
 	ngRes, _ := protocol.DecodePayload[protocol.NginxDeployResultPayload](*nrep)
 	if ngRes.OK {
 		t.Fatal("expected monitor_only to reject nginx.deploy")
 	}
 
-	// ratelimit.push works cleanly.
-	rlEnv, _ := protocol.NewEnvelope("3", protocol.TypeRateLimitPush, "s-1", 3, "", protocol.RateLimitPushPayload{
-		Policies: []protocol.UserRateLimitPolicy{{Email: "u@test", SpeedLimitBPS: 10240}},
+	rlEnv, _ := protocol.NewEnvelope("3", protocol.TypeRateLimitPush, 12, 3, "", protocol.RateLimitPushPayload{
+		Version: 7,
+		Users:   []protocol.UserRateLimitPolicy{{Email: "u@test", SpeedLimitBPS: 10240}},
 	})
 	rlRep, err := rt.handleCommand(context.Background(), rlEnv)
 	if err != nil || rlRep == nil {
@@ -72,5 +71,16 @@ func TestRuntimeRoleGuardAndRateLimitDispatch(t *testing.T) {
 	}
 	if rt.registry.EffectiveSpeedBPS("u@test") != 10240 {
 		t.Fatal("expected rate limit applied")
+	}
+	rlAck, _ := protocol.DecodePayload[protocol.RateLimitAckPayload](*rlRep)
+	if rlAck.Version != 7 {
+		t.Fatalf("expected ratelimit.ack version=7, got %+v", rlAck)
+	}
+
+	// Check stats.report uses flat window_start/window_end/user_deltas/nic_delta.
+	rt.registry.AddUp("u@test", 512)
+	sr := rt.buildStatsReport()
+	if sr.WindowEnd < sr.WindowStart || len(sr.UserDeltas) != 1 || sr.UserDeltas[0].UpBytes != 512 {
+		t.Fatalf("unexpected stats report: %+v", sr)
 	}
 }

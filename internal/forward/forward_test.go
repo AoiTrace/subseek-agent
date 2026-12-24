@@ -241,7 +241,7 @@ func TestNFTablesIPTablesAndAutoFallback(t *testing.T) {
 			{ID: "fb", Protocol: "tcp", ListenAddr: "127.0.0.1", ListenPort: port, TargetHost: "127.0.0.1", TargetPort: 9999, Enabled: true},
 		},
 	})
-	if !res.OK || res.Engine != EngineRelay {
+	if !res.OK || res.ActiveEngine != EngineRelay || res.RuleBytes == nil {
 		t.Fatalf("expected auto-fallback to relay, got %+v", res)
 	}
 }

@@ -193,10 +193,7 @@ func startRelayRule(parentCtx context.Context, r protocol.ForwardRule) (*activeR
 		cancel:  cancel,
 		sticky:  make(map[string]stickyEntry),
 	}
-	endPort := r.ListenPortEnd
-	if endPort == 0 {
-		endPort = r.ListenPort
-	}
+	endPort := r.EffectiveListenPortEnd()
 	protos := expandProtos(normalizedProto(r.Protocol))
 
 	for port := r.ListenPort; port <= endPort; port++ {
@@ -268,7 +265,7 @@ func (ar *activeRelayRule) handleTCPConn(client net.Conn, targetPort int) {
 	defer upstream.Close()
 
 	// Optional PROXY Protocol v1/v2 header injection.
-	switch strings.ToLower(strings.TrimSpace(ar.rule.ProxyProtocol)) {
+	switch strings.ToLower(strings.TrimSpace(string(ar.rule.ProxyProtocol))) {
 	case "v1":
 		hdr, herr := EncodeProxyProtocolV1(client.RemoteAddr(), client.LocalAddr())
 		if herr == nil {

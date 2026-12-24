@@ -82,8 +82,8 @@ func TestRealityProberTLS13H2AndSSRFGuard(t *testing.T) {
 		Port:    port,
 	}, 16)
 	for _, r := range blocked.Results {
-		if r.OK {
-			t.Fatalf("SSRF guard failed to block %s", r.Domain)
+		if r.OK || r.LatencyMs != -1 {
+			t.Fatalf("SSRF guard failed or latency_ms != -1 for %s: %+v", r.Domain, r)
 		}
 	}
 
@@ -110,7 +110,7 @@ func TestRealityProberTLS13H2AndSSRFGuard(t *testing.T) {
 		t.Fatalf("got %d results want 16", len(res.Results))
 	}
 	for i, r := range res.Results {
-		if !r.OK || !r.TLS13 || !r.H2 || !r.CertValid {
+		if !r.OK || r.LatencyMs < 0 || !r.TLS13 || !r.H2 || !r.CertValid {
 			t.Fatalf("result[%d] unexpected: %+v", i, r)
 		}
 		if i > 0 && res.Results[i-1].TotalRTTMs > r.TotalRTTMs {

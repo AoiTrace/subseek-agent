@@ -45,7 +45,6 @@ func TestWrapVisionConnZeroCopyFastPath(t *testing.T) {
 		t.Fatalf("expected *RateConn, got %T", got)
 	}
 
-	// Switch back to unlimited -> returns nil again!
 	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
 		{Email: "limited@example.com", SpeedLimitBPS: 0},
 	}, nil)
@@ -54,15 +53,57 @@ func TestWrapVisionConnZeroCopyFastPath(t *testing.T) {
 	}
 }
 
+func TestRateWriterHotMidConnectionLimitAndUnlimitedPeak(t *testing.T) {
+	const rate = 64 * 1024
+	const total = 128 * 1024
+
+	reg := NewRegistry()
+	dw := &discardBufWriter{}
+	// Connection opens BEFORE any speed limit policy exists!
+	rw := NewRateWriter(context.Background(), dw, reg, "hotuser", true)
+
+	// 1. Unlimited fast path: 64 KB completes near-instantly AND records peak BPS.
+	startFast := time.Now()
+	b0 := buf.NewWithSize(32 * 1024)
+	_, _ = b0.Write(make([]byte, 32*1024))
+	if err := rw.WriteMultiBuffer(buf.MultiBuffer{b0}); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(startFast) > 100*time.Millisecond {
+		t.Fatalf("unlimited fast path unexpectedly slow: %v", time.Since(startFast))
+	}
+	snaps := reg.SnapshotAndReset(time.Now())
+	if len(snaps) != 1 || snaps[0].UpBytes != 32*1024 || snaps[0].PeakUpBPS < 32*1024 {
+		t.Fatalf("expected unlimited peak/byte accounting, got %+v", snaps)
+	}
+
+	// 2. Push 64 KB/s MID-CONNECTION -> the very same open RateWriter throttles immediately!
+	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
+		{Email: "hotuser", SpeedLimitBPS: rate},
+	}, nil)
+	startSlow := time.Now()
+	chunk := make([]byte, 32*1024)
+	for sent := 0; sent < total; sent += len(chunk) {
+		b := buf.NewWithSize(int32(len(chunk)))
+		_, _ = b.Write(chunk)
+		if err := rw.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	elapsed := time.Since(startSlow)
+	if elapsed < 1200*time.Millisecond || elapsed > 3200*time.Millisecond {
+		t.Fatalf("mid-connection hot limit took %v (expected ~1.75s)", elapsed)
+	}
+}
+
 func TestRateWriterAndRateConnThroughput(t *testing.T) {
-	const rate = 64 * 1024      // 64 KB/s (burst = 16 KB)
-	const total = 128 * 1024    // 128 KB -> ideal ~1.75s
+	const rate = 64 * 1024
+	const total = 128 * 1024
 
 	reg := NewRegistry()
 	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
 		{Email: "u1", SpeedLimitBPS: rate},
 	}, nil)
-
 	dw := &discardBufWriter{}
 	rw := NewRateWriter(context.Background(), dw, reg, "u1", true)
 
@@ -83,7 +124,6 @@ func TestRateWriterAndRateConnThroughput(t *testing.T) {
 		t.Fatalf("wrote %d bytes, want %d", dw.n.Load(), total)
 	}
 
-	// Test RateConn via net.Pipe.
 	reg2 := NewRegistry()
 	reg2.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
 		{Email: "u2", SpeedLimitBPS: rate},
@@ -119,20 +159,17 @@ func TestDynamicRateHotSwitchAndTempExpiration(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	reg := NewRegistryWithClock(func() time.Time { return now })
 
-	// Temp limit active for 30s.
 	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
 		{Email: "temp", SpeedLimitBPS: 1024, TempUntilUnix: now.Unix() + 30},
 	}, nil)
 	if got := reg.EffectiveSpeedBPS("temp"); got != 1024 {
 		t.Fatalf("expected active temp limit 1024, got %d", got)
 	}
-	// Advance past expiry -> unlimited (0).
 	now = now.Add(31 * time.Second)
 	if got := reg.EffectiveSpeedBPS("temp"); got != 0 {
 		t.Fatalf("expected expired temp limit to revert to 0, got %d", got)
 	}
 
-	// Base + temp override.
 	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
 		{Email: "override", SpeedLimitBPS: 100000, TempSpeedLimitBPS: 8192, TempUntilUnix: now.Unix() + 60},
 	}, nil)
@@ -144,7 +181,6 @@ func TestDynamicRateHotSwitchAndTempExpiration(t *testing.T) {
 		t.Fatalf("expected revert to base 100000, got %d", got)
 	}
 
-	// Unblock waiting caller immediately when switching limited -> unlimited.
 	b := NewTokenBucket(1024)
 	_ = b.WaitN(context.Background(), 1024)
 	done := make(chan error, 1)
@@ -172,7 +208,6 @@ func TestDeviceLimitAndOnlineIPKickOldestConcurrent(t *testing.T) {
 		return now
 	})
 
-	// Device limit test under -race.
 	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
 		{Email: "dev", DeviceLimit: 3},
 	}, nil)
@@ -201,7 +236,6 @@ func TestDeviceLimitAndOnlineIPKickOldestConcurrent(t *testing.T) {
 		l.Release()
 	}
 
-	// Online IP limit reject mode.
 	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
 		{Email: "rej", OnlineIPLimit: 2, IPExceedAction: "reject"},
 	}, nil)
@@ -219,7 +253,6 @@ func TestDeviceLimitAndOnlineIPKickOldestConcurrent(t *testing.T) {
 	l1.Release()
 	l2.Release()
 
-	// Online IP limit kick_oldest mode (including synchronous Release inside closeFn!).
 	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
 		{Email: "kick", OnlineIPLimit: 2, IPExceedAction: "kick_oldest"},
 	}, nil)
@@ -227,7 +260,7 @@ func TestDeviceLimitAndOnlineIPKickOldestConcurrent(t *testing.T) {
 	var lease1a, lease1b *ConnLease
 	lease1a, err = reg.AcquireConn("kick", "10.0.0.1:1000", func() {
 		kicked1.Add(1)
-		lease1a.Release() // verify no deadlock on re-entrant release
+		lease1a.Release()
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -265,8 +298,11 @@ func TestDeviceLimitAndOnlineIPKickOldestConcurrent(t *testing.T) {
 			found = &snaps[i]
 		}
 	}
-	if found == nil || found.UpBytes != 4096 || found.DownBytes != 8192 || found.ActiveConns != 2 || len(found.OnlineIPs) != 2 {
+	if found == nil || found.UpBytes != 4096 || found.DownBytes != 8192 || found.ActiveConns != 2 || len(found.OnlineIPs) != 2 || found.OnlineIPs[0] != "10.0.0.2" || len(found.OnlineIPDetails) != 2 {
 		t.Fatalf("unexpected snapshot: %+v", found)
+	}
+	if reg.OnlineUsersCount() != 1 {
+		t.Fatalf("expected OnlineUsersCount=1, got %d", reg.OnlineUsersCount())
 	}
 	lease2.Release()
 	lease3.Release()

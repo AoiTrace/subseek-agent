@@ -109,7 +109,7 @@ func (e *ExternalManager) dialGRPC() (*grpc.ClientConn, error) {
 }
 
 // ListInbounds queries HandlerService.ListInbounds and fetches users per inbound.
-func (e *ExternalManager) ListInbounds(ctx context.Context) ([]wproto.ScannedInbound, error) {
+func (e *ExternalManager) ListInbounds(ctx context.Context, includeUsers bool) ([]wproto.ScannedInbound, error) {
 	conn, err := e.dialGRPC()
 	if err != nil {
 		return nil, err
@@ -127,11 +127,12 @@ func (e *ExternalManager) ListInbounds(ctx context.Context) ([]wproto.ScannedInb
 		if inb.ProxySettings != nil {
 			item.Protocol = inb.ProxySettings.Type
 		}
-		if ur, err := hc.GetInboundUsers(ctx, &proxymancmd.GetInboundUserRequest{Tag: inb.Tag}); err == nil {
-			item.UserCount = len(ur.Users)
+		if includeUsers {
+			if ur, err := hc.GetInboundUsers(ctx, &proxymancmd.GetInboundUserRequest{Tag: inb.Tag}); err == nil {
 			for _, u := range ur.Users {
 				item.Users = append(item.Users, wproto.ScannedUser{Email: u.Email, Level: u.Level})
 			}
+		}
 		}
 		out = append(out, item)
 	}
@@ -159,7 +160,7 @@ func (e *ExternalManager) AddUser(ctx context.Context, cred wproto.UserCredentia
 		},
 	}
 	_, err = hc.AlterInbound(ctx, &proxymancmd.AlterInboundRequest{
-		Tag:       cred.Tag,
+		Tag:       cred.EffectiveTag(),
 		Operation: xserial.ToTypedMessage(op),
 	})
 	return err
@@ -192,6 +193,39 @@ func (e *ExternalManager) QueryUserStats(ctx context.Context, reset bool) (map[s
 	sc := statscmd.NewStatsServiceClient(conn)
 	resp, err := sc.QueryStats(ctx, &statscmd.QueryStatsRequest{
 		Pattern: "user>>>",
+		Reset_:  reset,
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string][2]int64)
+	for _, s := range resp.Stat {
+		parts := strings.Split(s.Name, ">>>")
+		if len(parts) != 4 || parts[2] != "traffic" {
+			continue
+		}
+		cur := result[parts[1]]
+		if parts[3] == "uplink" {
+			cur[0] = s.Value
+		} else if parts[3] == "downlink" {
+			cur[1] = s.Value
+		}
+		result[parts[1]] = cur
+	}
+	return result, nil
+}
+
+// QueryInboundStats calls StatsService.QueryStats for inbound>>> counters.
+func (e *ExternalManager) QueryInboundStats(ctx context.Context, reset bool) (map[string][2]int64, error) {
+	conn, err := e.dialGRPC()
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	sc := statscmd.NewStatsServiceClient(conn)
+	resp, err := sc.QueryStats(ctx, &statscmd.QueryStatsRequest{
+		Pattern: "inbound>>>",
 		Reset_:  reset,
 	})
 	if err != nil {

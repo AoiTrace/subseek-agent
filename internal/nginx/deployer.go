@@ -161,16 +161,52 @@ func (d *Deployer) Deploy(ctx context.Context, req protocol.NginxDeployPayload) 
 		}
 	}
 
-	files := make([]protocol.NginxFileSpec, 0, len(req.Files)+1)
+	files := make([]protocol.NginxFileSpec, 0, len(req.Files)+3)
 	files = append(files, req.Files...)
-	if req.GenerateReality {
-		snippet, err := GenerateRealitySocketConfig(req.Domain, req.RealitySocket, req.RealityCertPath, req.RealityKeyPath)
+	safeDom := strings.ReplaceAll(req.Domain, "*", "wildcard")
+	certName := safeDom + ".crt"
+	if req.PathCert != "" {
+		certName = filepath.Base(req.PathCert)
+	}
+	keyName := safeDom + ".key"
+	if req.PathKey != "" {
+		keyName = filepath.Base(req.PathKey)
+	}
+	if req.CertPEM != "" {
+		files = append(files, protocol.NginxFileSpec{Kind: "cert", Name: certName, Content: req.CertPEM})
+	}
+	if req.KeyPEM != "" {
+		files = append(files, protocol.NginxFileSpec{Kind: "key", Name: keyName, Content: req.KeyPEM})
+	}
+	if req.ConfigContent != "" {
+		confName := "subseek-" + safeDom + ".conf"
+		files = append(files, protocol.NginxFileSpec{Kind: "conf", Name: confName, Content: req.ConfigContent})
+	} else if req.GenerateReality || req.UnixSockPath != "" {
+		sock := req.UnixSockPath
+		if sock == "" {
+			sock = req.RealitySocket
+		}
+		certPath := req.PathCert
+		if certPath == "" {
+			certPath = req.RealityCertPath
+		}
+		if certPath == "" && d.CertDir != "" {
+			certPath = filepath.Join(d.CertDir, certName)
+		}
+		keyPath := req.PathKey
+		if keyPath == "" {
+			keyPath = req.RealityKeyPath
+		}
+		if keyPath == "" && d.CertDir != "" {
+			keyPath = filepath.Join(d.CertDir, keyName)
+		}
+		snippet, err := GenerateRealitySocketConfig(req.Domain, sock, certPath, keyPath)
 		if err != nil {
-			return protocol.NginxDeployResultPayload{OK: false, Error: err.Error()}
+			return protocol.NginxDeployResultPayload{OK: false, SiteID: req.SiteID, Error: err.Error()}
 		}
 		files = append(files, protocol.NginxFileSpec{
 			Kind:    "conf",
-			Name:    "subseek-reality-" + strings.ReplaceAll(req.Domain, "*", "wildcard") + ".conf",
+			Name:    "subseek-reality-" + safeDom + ".conf",
 			Content: snippet,
 		})
 	}
@@ -245,17 +281,20 @@ func (d *Deployer) Deploy(ctx context.Context, req protocol.NginxDeployPayload) 
 		if err := os.WriteFile(tmp, rf.data, rf.mode); err != nil {
 			_ = os.Remove(tmp)
 			rollback()
-			return protocol.NginxDeployResultPayload{OK: false, RolledBack: true, Error: err.Error()}
+			return protocol.NginxDeployResultPayload{OK: false, SiteID: req.SiteID,
+		RolledBack: true, Error: err.Error()}
 		}
 		if err := os.Chmod(tmp, rf.mode); err != nil {
 			_ = os.Remove(tmp)
 			rollback()
-			return protocol.NginxDeployResultPayload{OK: false, RolledBack: true, Error: err.Error()}
+			return protocol.NginxDeployResultPayload{OK: false, SiteID: req.SiteID,
+		RolledBack: true, Error: err.Error()}
 		}
 		if err := os.Rename(tmp, rf.path); err != nil {
 			_ = os.Remove(tmp)
 			rollback()
-			return protocol.NginxDeployResultPayload{OK: false, RolledBack: true, Error: err.Error()}
+			return protocol.NginxDeployResultPayload{OK: false, SiteID: req.SiteID,
+		RolledBack: true, Error: err.Error()}
 		}
 	}
 
@@ -265,7 +304,8 @@ func (d *Deployer) Deploy(ctx context.Context, req protocol.NginxDeployPayload) 
 		rollback()
 		return protocol.NginxDeployResultPayload{
 			OK:         false,
-			RolledBack: true,
+			SiteID: req.SiteID,
+		RolledBack: true,
 			Output:     strings.TrimSpace(string(out)),
 			Error:      fmt.Sprintf("nginx -t failed: %v", err),
 		}
@@ -277,7 +317,8 @@ func (d *Deployer) Deploy(ctx context.Context, req protocol.NginxDeployPayload) 
 			rollback()
 			return protocol.NginxDeployResultPayload{
 				OK:         false,
-				RolledBack: true,
+				SiteID: req.SiteID,
+		RolledBack: true,
 				Output:     strings.TrimSpace(string(reloadOut)),
 				Error:      fmt.Sprintf("nginx -s reload failed: %v", rerr),
 			}
@@ -288,6 +329,7 @@ func (d *Deployer) Deploy(ctx context.Context, req protocol.NginxDeployPayload) 
 
 	return protocol.NginxDeployResultPayload{
 		OK:     true,
+		SiteID: req.SiteID,
 		Output: strings.TrimSpace(string(out)),
 	}
 }

@@ -206,3 +206,17 @@ func (m *EndpointManager) RecordFailure() (bool, string) {
 	}
 	return false, m.endpoints[m.activeIdx]
 }
+
+// Update dynamically replaces the ordered endpoint list (e.g. from register_ack or pull config).
+func (m *EndpointManager) Update(masterURL, agentDomain string, backups []string) {
+	fresh := NewEndpointManager(masterURL, agentDomain, backups)
+	if len(fresh.endpoints) == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.endpoints = fresh.endpoints
+	if m.activeIdx >= len(m.endpoints) {
+		m.activeIdx = 0
+	}
+	m.mu.Unlock()
+}

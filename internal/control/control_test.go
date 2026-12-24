@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,25 +26,21 @@ func TestEndpointFailoverAndPrimaryRecovery(t *testing.T) {
 	em.primaryProbeInterval = 60 * time.Second
 
 	eps := em.Endpoints()
-	if len(eps) != 7 { // agent_domain + master_url + 5 backups (6th ignored)
+	if len(eps) != 7 {
 		t.Fatalf("got %d endpoints (%v), want 7", len(eps), eps)
 	}
 	if eps[0] != "https://agent.example.com" {
 		t.Fatalf("expected agent_domain first, got %s", eps[0])
 	}
-
-	// 2 failures stay on primary.
 	if rot, _ := em.RecordFailure(); rot {
 		t.Fatal("should not rotate after 1st failure")
 	}
 	if rot, _ := em.RecordFailure(); rot {
 		t.Fatal("should not rotate after 2nd failure")
 	}
-	// 3rd failure rotates to master.example.com.
 	if rot, next := em.RecordFailure(); !rot || next != "https://master.example.com" {
 		t.Fatalf("expected rotation to master.example.com, got rot=%v next=%s", rot, next)
 	}
-	// After PrimaryProbeInterval, Current() probes primary again.
 	now = now.Add(61 * time.Second)
 	if cur := em.Current(); cur != "https://agent.example.com" {
 		t.Fatalf("expected failback probe to primary, got %s", cur)
@@ -56,15 +53,15 @@ func TestEndpointFailoverAndPrimaryRecovery(t *testing.T) {
 
 func TestBackoffBoundsAndJitter(t *testing.T) {
 	b := NewBackoff()
-	b.randFn = func() float64 { return 0.0 } // -20%
+	b.randFn = func() float64 { return 0.0 }
 	if d := b.Next(); d != 800*time.Millisecond {
 		t.Fatalf("got %v want 800ms", d)
 	}
-	b.randFn = func() float64 { return 1.0 } // +20%
+	b.randFn = func() float64 { return 1.0 }
 	if d := b.Next(); d != 2400*time.Millisecond {
 		t.Fatalf("got %v want 2.4s", d)
 	}
-	b.randFn = func() float64 { return 0.5 } // 0% jitter
+	b.randFn = func() float64 { return 0.5 }
 	var last time.Duration
 	for i := 0; i < 10; i++ {
 		last = b.Next()
@@ -85,6 +82,7 @@ func TestWSModeEndToEnd(t *testing.T) {
 	upgrader := websocket.Upgrader{}
 
 	gotReg := make(chan protocol.Envelope, 1)
+	gotHB := make(chan protocol.Envelope, 1)
 	gotReply := make(chan protocol.Envelope, 1)
 	gotStats := make(chan protocol.Envelope, 1)
 
@@ -105,10 +103,16 @@ func TestWSModeEndToEnd(t *testing.T) {
 		}
 		gotReg <- reg
 
-		ack, _ := protocol.NewEnvelope("ack-1", protocol.TypeAgentRegisterAck, "srv-1", 1, reg.ID, protocol.AgentRegisterAckPayload{Accepted: true})
+		ack, _ := protocol.NewEnvelope("ack-1", protocol.TypeAgentRegisterAck, 12, 1, reg.ID, protocol.AgentRegisterAckPayload{
+			ServerID:             12,
+			Role:                 protocol.RoleFull,
+			HeartbeatIntervalSec: 1,
+			StatsIntervalSec:     1,
+			BackupMasterURLs:     []string{"https://b-ack.example.com"},
+		})
 		_ = conn.WriteJSON(ack)
 
-		cmd, _ := protocol.NewEnvelope("cmd-1", protocol.TypeRateLimitPush, "srv-1", 2, "", protocol.RateLimitPushPayload{ReplaceAll: true})
+		cmd, _ := protocol.NewEnvelope("cmd-1", protocol.TypeRateLimitPush, 12, 2, "", protocol.RateLimitPushPayload{Version: 3})
 		_ = conn.WriteJSON(cmd)
 
 		for {
@@ -117,30 +121,48 @@ func TestWSModeEndToEnd(t *testing.T) {
 				return
 			}
 			switch env.Type {
+			case protocol.TypeAgentHeartbeat:
+				select {
+				case gotHB <- env:
+				default:
+				}
 			case protocol.TypeRateLimitAck:
 				gotReply <- env
 			case protocol.TypeStatsReport:
-				gotStats <- env
+				select {
+				case gotStats <- env:
+				default:
+				}
 			}
 		}
 	}))
 	defer srv.Close()
 
+	var ackServerID atomic.Int64
 	cli, err := NewClient(ClientConfig{
-		ServerID:          "srv-1",
+		ServerID:          0,
 		Token:             token,
 		Secret:            secret,
-		Version:           "test",
+		Version:           "0.2.0",
 		Role:              protocol.RoleFull,
 		Mode:              "ws",
 		MasterURL:         srv.URL,
-		HeartbeatInterval: 100 * time.Millisecond,
-		StatsInterval:     80 * time.Millisecond,
+		XrayVersion:       "embedded-mmwx",
+		HeartbeatInterval: 60 * time.Millisecond,
+		StatsInterval:     60 * time.Millisecond,
+		OnRegisterAck: func(info RegisterAckInfo) {
+			ackServerID.Store(info.ServerID)
+		},
 		StatsProvider: func() *protocol.StatsReportPayload {
-			return &protocol.StatsReportPayload{WindowSec: 1, Users: []protocol.UserTrafficDelta{{Email: "alice", UpBytes: 100}}}
+			return &protocol.StatsReportPayload{
+				WindowStart: 100,
+				WindowEnd:   101,
+				UserDeltas:  []protocol.UserTrafficDelta{{Email: "alice", UpBytes: 100, OnlineIPs: []string{"1.2.3.4"}}},
+				NICDelta:    protocol.NICDelta{Rx: 50, Tx: 60},
+			}
 		},
 		Handler: func(ctx context.Context, env protocol.Envelope) (*protocol.Envelope, error) {
-			rep, err := protocol.NewEnvelope("r1", protocol.TypeRateLimitAck, "srv-1", 0, env.ID, protocol.RateLimitAckPayload{OK: true, Applied: 1})
+			rep, err := protocol.NewEnvelope("r1", protocol.TypeRateLimitAck, 0, 0, env.ID, protocol.RateLimitAckPayload{OK: true, Version: 3, Applied: 1})
 			return &rep, err
 		},
 	})
@@ -155,33 +177,47 @@ func TestWSModeEndToEnd(t *testing.T) {
 
 	select {
 	case reg := <-gotReg:
-		if reg.Type != protocol.TypeAgentRegister {
-			t.Fatalf("expected agent.register, got %s", reg.Type)
+		rp, err := protocol.DecodePayload[protocol.AgentRegisterPayload](reg)
+		if err != nil || rp.AgentVersion != "0.2.0" || rp.XrayVersion != "embedded-mmwx" {
+			t.Fatalf("unexpected register payload: %+v err=%v", rp, err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout waiting for agent.register")
 	}
 	select {
 	case rep := <-gotReply:
-		if rep.ReplyTo != "cmd-1" {
-			t.Fatalf("expected reply_to cmd-1, got %s", rep.ReplyTo)
+		if rep.ReplyTo != "cmd-1" || rep.ServerID != 12 {
+			t.Fatalf("expected reply_to cmd-1 with acked server_id=12, got %+v", rep)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout waiting for command reply")
 	}
 	select {
+	case hb := <-gotHB:
+		hp, err := protocol.DecodePayload[protocol.AgentHeartbeatPayload](hb)
+		if err != nil || hb.ServerID != 12 {
+			t.Fatalf("unexpected heartbeat: %+v err=%v", hp, err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for heartbeat")
+	}
+	select {
 	case st := <-gotStats:
-		if st.Type != protocol.TypeStatsReport {
-			t.Fatalf("unexpected stats envelope: %s", st.Type)
+		sp, err := protocol.DecodePayload[protocol.StatsReportPayload](st)
+		if err != nil || len(sp.UserDeltas) != 1 || sp.UserDeltas[0].OnlineIPs[0] != "1.2.3.4" {
+			t.Fatalf("unexpected stats.report: %+v err=%v", sp, err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeout waiting for stats.report")
+	}
+	if ackServerID.Load() != 12 {
+		t.Fatalf("expected OnRegisterAck server_id=12, got %d", ackServerID.Load())
 	}
 	cancel()
 	<-done
 }
 
-func TestHTTPModeFailoverAndPullMode(t *testing.T) {
+func TestHTTPCommandsObjectAndPullModeContract(t *testing.T) {
 	const secret = "s"
 	const token = "t"
 	var hbCount, cmdReplyCount atomic.Int32
@@ -203,10 +239,11 @@ func TestHTTPModeFailoverAndPullMode(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case "/api/agent/commands":
 			if cmdReplyCount.Load() == 0 {
-				cmd, _ := protocol.NewEnvelope("hc-1", protocol.TypeRateLimitPush, "srv-1", 1, "", protocol.RateLimitPushPayload{})
-				_ = json.NewEncoder(w).Encode([]protocol.Envelope{cmd})
+				cmd, _ := protocol.NewEnvelope("hc-1", protocol.TypeRateLimitPush, 12, 1, "", protocol.RateLimitPushPayload{Version: 1})
+				// Master returns {"commands": [...]}.
+				_ = json.NewEncoder(w).Encode(map[string]any{"commands": []protocol.Envelope{cmd}})
 			} else {
-				w.WriteHeader(http.StatusNoContent)
+				_ = json.NewEncoder(w).Encode(map[string]any{"commands": []protocol.Envelope{}})
 			}
 		case "/api/agent/report":
 			cmdReplyCount.Add(1)
@@ -216,7 +253,7 @@ func TestHTTPModeFailoverAndPullMode(t *testing.T) {
 	defer healthySrv.Close()
 
 	cli, err := NewClient(ClientConfig{
-		ServerID:          "srv-1",
+		ServerID:          12,
 		Token:             token,
 		Secret:            secret,
 		Mode:              "http",
@@ -225,7 +262,7 @@ func TestHTTPModeFailoverAndPullMode(t *testing.T) {
 		HeartbeatInterval: 30 * time.Millisecond,
 		StatsInterval:     time.Second,
 		Handler: func(ctx context.Context, env protocol.Envelope) (*protocol.Envelope, error) {
-			rep, _ := protocol.NewEnvelope("hr-1", protocol.TypeRateLimitAck, "srv-1", 0, env.ID, protocol.RateLimitAckPayload{OK: true})
+			rep, _ := protocol.NewEnvelope("hr-1", protocol.TypeRateLimitAck, 12, 0, env.ID, protocol.RateLimitAckPayload{OK: true})
 			return &rep, nil
 		},
 	})
@@ -245,44 +282,75 @@ func TestHTTPModeFailoverAndPullMode(t *testing.T) {
 	}
 	cancel()
 	if hbCount.Load() == 0 || cmdReplyCount.Load() == 0 {
-		t.Fatalf("expected HTTP failover to healthy backup (hb=%d reply=%d)", hbCount.Load(), cmdReplyCount.Load())
+		t.Fatalf("expected HTTP failover + {\"commands\":[...]} parse (hb=%d reply=%d)", hbCount.Load(), cmdReplyCount.Load())
 	}
 
-	// Pull mode test (ETag + 304).
+	// Pull mode: ?version=<v>, canonical signature path "/api/agent/config", POST replies to /api/agent/pull-report.
+	var mu sync.Mutex
+	var pullQueries []string
+	var pullReports atomic.Int32
 	var syncHits atomic.Int32
+
 	pullSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("If-None-Match") == `"v1"` {
-			w.WriteHeader(http.StatusNotModified)
+		body, _ := io.ReadAll(r.Body)
+		if err := protocol.VerifyRequest(secret, r.Header, r.Method, r.URL.Path, body, time.Now(), nil); err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
 			return
 		}
-		w.Header().Set("ETag", `"v1"`)
-		_ = json.NewEncoder(w).Encode(PullResponse{
-			Version:    "v1",
-			ConfigJSON: json.RawMessage(`{"inbounds":[]}`),
-			RateLimits: &protocol.RateLimitPushPayload{ReplaceAll: true},
+		if r.URL.Path == "/api/agent/pull-report" {
+			pullReports.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		mu.Lock()
+		pullQueries = append(pullQueries, r.URL.Query().Get("version"))
+		mu.Unlock()
+		if r.URL.Query().Get("version") == "5" {
+			_ = json.NewEncoder(w).Encode(PullConfigResponse{UpToDate: true, Version: 5})
+			return
+		}
+		pending, _ := protocol.NewEnvelope("pc-1", protocol.TypeXrayInboundsScan, 12, 1, "", protocol.XrayInboundsScanPayload{IncludeUsers: true})
+		_ = json.NewEncoder(w).Encode(PullConfigResponse{
+			UpToDate:        false,
+			Version:         5,
+			Config:          json.RawMessage(`{"inbounds":[]}`),
+			RateLimits:      &protocol.RateLimitPushPayload{Version: 2},
+			PendingCommands: []protocol.Envelope{pending},
 		})
 	}))
 	defer pullSrv.Close()
 
 	pcli, err := NewClient(ClientConfig{
-		ServerID:     "srv-1",
-		Token:        token,
-		Secret:       secret,
-		Mode:         "pull",
-		MasterURL:    pullSrv.URL,
-		PullInterval: 30 * time.Millisecond,
+		ServerID:      12,
+		Token:         token,
+		Secret:        secret,
+		Mode:          "pull",
+		MasterURL:     pullSrv.URL,
+		PullInterval:  30 * time.Millisecond,
+		StatsInterval: 50 * time.Millisecond,
+		StatsProvider: func() *protocol.StatsReportPayload {
+			return &protocol.StatsReportPayload{WindowStart: 1, WindowEnd: 2}
+		},
 		Handler: func(ctx context.Context, env protocol.Envelope) (*protocol.Envelope, error) {
 			syncHits.Add(1)
-			return nil, nil
+			rep, _ := protocol.NewEnvelope("pr", protocol.TypeRateLimitAck, 12, 0, env.ID, protocol.RateLimitAckPayload{OK: true})
+			return &rep, nil
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pctx, pcancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+	pctx, pcancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer pcancel()
 	_ = pcli.Run(pctx)
-	if syncHits.Load() != 2 {
-		t.Fatalf("expected exactly 2 dispatches (config + ratelimits) with ETag 304 skipping repeats, got %d", syncHits.Load())
+
+	mu.Lock()
+	qs := append([]string(nil), pullQueries...)
+	mu.Unlock()
+	if len(qs) < 2 || qs[0] != "0" || qs[1] != "5" {
+		t.Fatalf("expected pull query versions [0, 5, ...], got %v", qs)
+	}
+	if syncHits.Load() != 3 || pullReports.Load() < 3 {
+		t.Fatalf("expected 3 dispatches (config+ratelimit+pending) & >=3 pull-reports, got hits=%d reports=%d", syncHits.Load(), pullReports.Load())
 	}
 }

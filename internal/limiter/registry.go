@@ -411,6 +411,25 @@ func (r *Registry) TotalActiveConns() int64 {
 	return total
 }
 
+// OnlineUsersCount returns the number of distinct users with >= 1 active connection or online IP.
+func (r *Registry) OnlineUsersCount() int {
+	r.mu.RLock()
+	list := make([]*userState, 0, len(r.users))
+	for _, u := range r.users {
+		list = append(list, u)
+	}
+	r.mu.RUnlock()
+	count := 0
+	for _, u := range list {
+		u.mu.Lock()
+		if u.activeConns > 0 || len(u.onlineIPs) > 0 {
+			count++
+		}
+		u.mu.Unlock()
+	}
+	return count
+}
+
 // SnapshotAndReset collects per-user byte deltas, peaks, active connection counts,
 // and online IP lists, resetting interval delta/peak counters for the next window.
 func (r *Registry) SnapshotAndReset(now time.Time) []protocol.UserTrafficDelta {
@@ -440,11 +459,11 @@ func (r *Registry) SnapshotAndReset(now time.Time) []protocol.UserTrafficDelta {
 
 		u.mu.Lock()
 		active := u.activeConns
-		var ips []protocol.OnlineIPInfo
+		var ipDetails []protocol.OnlineIPInfo
 		if len(u.onlineIPs) > 0 {
-			ips = make([]protocol.OnlineIPInfo, 0, len(u.onlineIPs))
+			ipDetails = make([]protocol.OnlineIPInfo, 0, len(u.onlineIPs))
 			for _, ie := range u.onlineIPs {
-				ips = append(ips, protocol.OnlineIPInfo{
+				ipDetails = append(ipDetails, protocol.OnlineIPInfo{
 					IP:          ie.ip,
 					ConnCount:   len(ie.conns),
 					FirstSeenAt: ie.firstSeen.Unix(),
@@ -453,24 +472,32 @@ func (r *Registry) SnapshotAndReset(now time.Time) []protocol.UserTrafficDelta {
 		}
 		u.mu.Unlock()
 
-		sort.Slice(ips, func(i, j int) bool {
-			if ips[i].FirstSeenAt != ips[j].FirstSeenAt {
-				return ips[i].FirstSeenAt < ips[j].FirstSeenAt
+		sort.Slice(ipDetails, func(i, j int) bool {
+			if ipDetails[i].FirstSeenAt != ipDetails[j].FirstSeenAt {
+				return ipDetails[i].FirstSeenAt < ipDetails[j].FirstSeenAt
 			}
-			return ips[i].IP < ips[j].IP
+			return ipDetails[i].IP < ipDetails[j].IP
 		})
+		var ips []string
+		if len(ipDetails) > 0 {
+			ips = make([]string, 0, len(ipDetails))
+			for _, d := range ipDetails {
+				ips = append(ips, d.IP)
+			}
+		}
 
 		if up == 0 && down == 0 && active == 0 && len(ips) == 0 {
 			continue
 		}
 		out = append(out, protocol.UserTrafficDelta{
-			Email:       u.email,
-			UpBytes:     up,
-			DownBytes:   down,
-			PeakUpBPS:   peakUp,
-			PeakDownBPS: peakDown,
-			ActiveConns: active,
-			OnlineIPs:   ips,
+			Email:           u.email,
+			UpBytes:         up,
+			DownBytes:       down,
+			PeakUpBPS:       peakUp,
+			PeakDownBPS:     peakDown,
+			ActiveConns:     int(active),
+			OnlineIPs:       ips,
+			OnlineIPDetails: ipDetails,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })

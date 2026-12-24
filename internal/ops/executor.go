@@ -4,61 +4,111 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AoiTrace/subseek-agent/internal/config"
+	"github.com/AoiTrace/subseek-agent/internal/netguard"
 	"github.com/AoiTrace/subseek-agent/internal/protocol"
+	"github.com/AoiTrace/subseek-agent/internal/xray"
 )
 
-// Whitelisted actions (arbitrary shell commands are strictly forbidden).
+// All 9 core whitelisted operational actions (+ diagnostics).
+// Arbitrary shell strings are strictly forbidden.
 const (
+	ActionXrayInstall   = "xray.install"
+	ActionXrayStart     = "xray.start"
+	ActionXrayStop      = "xray.stop"
+	ActionXrayRestart   = "xray.restart"
+	ActionXrayUninstall = "xray.uninstall"
+	ActionNginxInstall  = "nginx.install"
+	ActionNginxReload   = "nginx.reload"
+	ActionAgentUpgrade  = "agent.upgrade"
+	ActionGeoDataUpdate = "geodata.update"
+
+	// Diagnostic helpers.
 	ActionAgentVersion = "agent.version"
 	ActionAgentHealth  = "agent.health"
-	ActionAgentUpgrade = "agent.upgrade"
 	ActionXrayStatus   = "xray.status"
-	ActionXrayRestart  = "xray.restart"
 	ActionNginxTest    = "nginx.test"
-	ActionNginxReload  = "nginx.reload"
 	ActionSysUptime    = "sys.uptime"
 	ActionSysInfo      = "sys.info"
 )
 
-// EmitFunc streams incremental ops.stream payloads to Master (SSE relay).
+// CmdRunner abstracts exec calls for unit testing without shell invocation.
+type CmdRunner func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+// XrayLifecycle links ops xray.start/stop/restart to the active xray.Controller.
+type XrayLifecycle interface {
+	StartLast(ctx context.Context) error
+	Stop(ctx context.Context) error
+}
+
+// EmitFunc streams ordered ops.stream payloads to Master (SSE relay).
 type EmitFunc func(protocol.OpsStreamPayload)
 
-// Executor runs strictly whitelisted operational commands with line-by-line streaming.
+// Executor runs strictly whitelisted operational commands with monotonic seq & progress.
 type Executor struct {
 	Version         string
 	Role            string
 	XrayServiceName string
+	XrayBinaryPath  string
+	GeoDataDir      string
+	GeoIPURL        string
+	GeoSiteURL      string
 	NginxBin        string
 	SelfBinaryPath  string
 	AllowInsecureDL bool // tests only (allows http://127.0.0.1)
+	MaxDownloadB    int64
+	XrayCtrl        XrayLifecycle
+	RunCmd          CmdRunner
+	LookPath        func(string) (string, error)
 }
 
-// Execute validates action against the whitelist and role guard, streams stdout/stderr
-// line by line via emit, and finishes with a Done=true payload.
+func (e *Executor) lookPath(bin string) bool {
+	lp := e.LookPath
+	if lp == nil {
+		lp = exec.LookPath
+	}
+	_, err := lp(bin)
+	return err == nil
+}
+
+func (e *Executor) maxBytes() int64 {
+	if e.MaxDownloadB > 0 {
+		return e.MaxDownloadB
+	}
+	return netguard.MaxDownloadBytes
+}
+
+// Execute validates action against the whitelist and role guard, streams stdout/stderr/status
+// frames with monotonically increasing seq and progress (0-100), and terminates with Done=true.
 func (e *Executor) Execute(ctx context.Context, req protocol.OpsExecPayload, emit EmitFunc) {
 	if emit == nil {
 		emit = func(protocol.OpsStreamPayload) {}
 	}
-	send := func(stream, line string) {
+	var seq atomic.Uint64
+	send := func(stream, line string, progress int) {
+		if progress < 0 {
+			progress = 0
+		}
+		if progress > 100 {
+			progress = 100
+		}
 		emit(protocol.OpsStreamPayload{
-			TaskID: req.TaskID,
-			Stream: stream,
-			Line:   line,
+			TaskID:   req.TaskID,
+			Seq:      seq.Add(1),
+			Stream:   stream,
+			Line:     line,
+			Progress: progress,
 		})
 	}
 	finish := func(code int, err error) {
@@ -66,82 +116,251 @@ func (e *Executor) Execute(ctx context.Context, req protocol.OpsExecPayload, emi
 		if err != nil {
 			msg = err.Error()
 		}
+		prog := 100
+		if code != 0 {
+			prog = 0
+		}
 		emit(protocol.OpsStreamPayload{
 			TaskID:   req.TaskID,
-			Stream:   "system",
+			Seq:      seq.Add(1),
+			Stream:   "status",
+			Progress: prog,
 			Done:     true,
 			ExitCode: code,
 			Error:    msg,
 		})
 	}
 
-	timeout := 60 * time.Second
+	op := req.EffectiveOp()
+	params := req.EffectiveParams()
+
+	timeout := 120 * time.Second
 	if req.TimeoutSec > 0 && req.TimeoutSec <= 600 {
 		timeout = time.Duration(req.TimeoutSec) * time.Second
 	}
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err := config.CheckRoleGuard(e.Role, req.Action); err != nil {
+	if err := config.CheckRoleGuard(e.Role, op); err != nil {
 		finish(1, err)
 		return
 	}
 
-	switch req.Action {
+	svc := e.XrayServiceName
+	if svc == "" {
+		svc = "xray"
+	}
+	nginxBin := e.NginxBin
+	if nginxBin == "" {
+		nginxBin = "nginx"
+	}
+
+	switch op {
 	case ActionAgentVersion:
-		send("stdout", "subseek-agent "+e.Version+" ("+runtime.GOOS+"/"+runtime.GOARCH+")")
+		send("stdout", "subseek-agent "+e.Version+" ("+runtime.GOOS+"/"+runtime.GOARCH+")", 50)
 		finish(0, nil)
 	case ActionAgentHealth:
-		send("stdout", "status=ok role="+e.Role)
+		send("stdout", "status=ok role="+e.Role, 50)
 		finish(0, nil)
 	case ActionSysInfo:
 		host, _ := os.Hostname()
-		send("stdout", fmt.Sprintf("hostname=%s os=%s arch=%s cpus=%d", host, runtime.GOOS, runtime.GOARCH, runtime.NumCPU()))
+		send("stdout", fmt.Sprintf("hostname=%s os=%s arch=%s cpus=%d", host, runtime.GOOS, runtime.GOARCH, runtime.NumCPU()), 50)
 		finish(0, nil)
 	case ActionSysUptime:
 		if data, err := os.ReadFile("/proc/uptime"); err == nil {
-			send("stdout", strings.TrimSpace(string(data)))
+			send("stdout", strings.TrimSpace(string(data)), 50)
 			finish(0, nil)
 		} else {
 			e.runStreamingCmd(tctx, send, finish, "uptime")
 		}
 	case ActionXrayStatus:
-		svc := e.XrayServiceName
-		if svc == "" {
-			svc = "xray"
-		}
 		e.runStreamingCmd(tctx, send, finish, "systemctl", "status", "--no-pager", svc)
+	case ActionXrayStart:
+		send("status", "starting xray", 20)
+		if e.XrayCtrl != nil {
+			if err := e.XrayCtrl.StartLast(tctx); err != nil {
+				finish(1, err)
+				return
+			}
+			send("stdout", "xray started", 90)
+			finish(0, nil)
+			return
+		}
+		e.runStreamingCmd(tctx, send, finish, "systemctl", "start", svc)
+	case ActionXrayStop:
+		send("status", "stopping xray", 20)
+		if e.XrayCtrl != nil {
+			if err := e.XrayCtrl.Stop(tctx); err != nil {
+				finish(1, err)
+				return
+			}
+			send("stdout", "xray stopped", 90)
+			finish(0, nil)
+			return
+		}
+		e.runStreamingCmd(tctx, send, finish, "systemctl", "stop", svc)
 	case ActionXrayRestart:
-		svc := e.XrayServiceName
-		if svc == "" {
-			svc = "xray"
+		send("status", "restarting xray", 20)
+		if e.XrayCtrl != nil {
+			_ = e.XrayCtrl.Stop(tctx)
+			if err := e.XrayCtrl.StartLast(tctx); err != nil {
+				finish(1, err)
+				return
+			}
+			send("stdout", "xray restarted", 90)
+			finish(0, nil)
+			return
 		}
 		e.runStreamingCmd(tctx, send, finish, "systemctl", "restart", svc)
+	case ActionXrayInstall:
+		if err := e.installXray(tctx, params, send); err != nil {
+			finish(1, err)
+			return
+		}
+		finish(0, nil)
+	case ActionXrayUninstall:
+		if err := e.uninstallXray(tctx, svc, send); err != nil {
+			finish(1, err)
+			return
+		}
+		finish(0, nil)
+	case ActionNginxInstall:
+		e.installNginx(tctx, send, finish)
 	case ActionNginxTest:
-		bin := e.NginxBin
-		if bin == "" {
-			bin = "nginx"
-		}
-		e.runStreamingCmd(tctx, send, finish, bin, "-t")
+		e.runStreamingCmd(tctx, send, finish, nginxBin, "-t")
 	case ActionNginxReload:
-		bin := e.NginxBin
-		if bin == "" {
-			bin = "nginx"
+		send("status", "validating nginx config", 25)
+		if out, err := e.execSimple(tctx, nginxBin, "-t"); err != nil {
+			if len(out) > 0 {
+				send("stderr", strings.TrimSpace(string(out)), 25)
+			}
+			finish(1, fmt.Errorf("nginx -t failed: %w", err))
+			return
 		}
-		e.runStreamingCmd(tctx, send, finish, bin, "-s", "reload")
+		send("status", "reloading nginx", 70)
+		e.runStreamingCmd(tctx, send, finish, nginxBin, "-s", "reload")
+	case ActionGeoDataUpdate:
+		dir := params["geodata_dir"]
+		if dir == "" {
+			dir = e.GeoDataDir
+		}
+		geoipURL := params["geoip_url"]
+		if geoipURL == "" {
+			geoipURL = e.GeoIPURL
+		}
+		geositeURL := params["geosite_url"]
+		if geositeURL == "" {
+			geositeURL = e.GeoSiteURL
+		}
+		send("status", "updating geodata files", 30)
+		if err := xray.EnsureGeoDataWithOptions(tctx, dir, geoipURL, geositeURL, true, e.AllowInsecureDL); err != nil {
+			finish(1, err)
+			return
+		}
+		send("stdout", "geodata updated in "+dir, 95)
+		finish(0, nil)
 	case ActionAgentUpgrade:
-		err := e.upgradeSelf(tctx, req.Args["url"], req.Args["sha256"], send)
-		if err != nil {
+		if err := e.upgradeSelf(tctx, params["url"], params["sha256"], send); err != nil {
 			finish(1, err)
 			return
 		}
 		finish(0, nil)
 	default:
-		finish(126, fmt.Errorf("ops action %q is not in whitelist", req.Action))
+		finish(126, fmt.Errorf("ops action %q is not in whitelist", op))
 	}
 }
 
-func (e *Executor) runStreamingCmd(ctx context.Context, send func(string, string), finish func(int, error), name string, args ...string) {
+func (e *Executor) execSimple(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if e.RunCmd != nil {
+		return e.RunCmd(ctx, name, args...)
+	}
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+func (e *Executor) installXray(ctx context.Context, params map[string]string, send func(string, string, int)) error {
+	rawURL := strings.TrimSpace(params["url"])
+	expectedSHA := strings.TrimSpace(params["sha256"])
+	if rawURL == "" {
+		return errors.New("xray.install requires params.url")
+	}
+	if len(expectedSHA) != 64 {
+		return errors.New("xray.install requires a valid 64-hex params.sha256")
+	}
+	target := e.XrayBinaryPath
+	if target == "" {
+		target = "/usr/local/bin/xray"
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	send("status", "downloading xray binary", 25)
+	if err := netguard.DownloadAtomic(ctx, rawURL, target, expectedSHA, e.maxBytes(), e.AllowInsecureDL, 0o755); err != nil {
+		return err
+	}
+	if err := verifyExecutableHeader(target); err != nil {
+		_ = os.Remove(target)
+		return err
+	}
+	send("stdout", "xray installed at "+target, 95)
+	return nil
+}
+
+func (e *Executor) uninstallXray(ctx context.Context, svc string, send func(string, string, int)) error {
+	send("status", "stopping xray service", 30)
+	if e.XrayCtrl != nil {
+		_ = e.XrayCtrl.Stop(ctx)
+	} else {
+		_, _ = e.execSimple(ctx, "systemctl", "stop", svc)
+	}
+	target := e.XrayBinaryPath
+	if target == "" {
+		target = "/usr/local/bin/xray"
+	}
+	send("status", "removing xray binary", 70)
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	send("stdout", "xray uninstalled", 95)
+	return nil
+}
+
+func (e *Executor) installNginx(ctx context.Context, send func(string, string, int), finish func(int, error)) {
+	send("status", "detecting package manager", 15)
+	switch {
+	case e.lookPath("apt-get"):
+		send("status", "installing nginx via apt-get", 40)
+		e.runStreamingCmd(ctx, send, finish, "apt-get", "install", "-y", "nginx")
+	case e.lookPath("dnf"):
+		send("status", "installing nginx via dnf", 40)
+		e.runStreamingCmd(ctx, send, finish, "dnf", "install", "-y", "nginx")
+	case e.lookPath("yum"):
+		send("status", "installing nginx via yum", 40)
+		e.runStreamingCmd(ctx, send, finish, "yum", "install", "-y", "nginx")
+	default:
+		finish(1, errors.New("no supported package manager (apt-get/dnf/yum) found"))
+	}
+}
+
+func (e *Executor) runStreamingCmd(ctx context.Context, send func(string, string, int), finish func(int, error), name string, args ...string) {
+	if e.RunCmd != nil {
+		out, err := e.RunCmd(ctx, name, args...)
+		if len(out) > 0 {
+			for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+				if err != nil {
+					send("stderr", line, 60)
+				} else {
+					send("stdout", line, 80)
+				}
+			}
+		}
+		if err != nil {
+			finish(1, err)
+			return
+		}
+		finish(0, nil)
+		return
+	}
+
 	cmd := exec.CommandContext(ctx, name, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -164,7 +383,7 @@ func (e *Executor) runStreamingCmd(ctx context.Context, send func(string, string
 		sc := bufio.NewScanner(r)
 		sc.Buffer(make([]byte, 4096), 256*1024)
 		for sc.Scan() {
-			send(kind, sc.Text())
+			send(kind, sc.Text(), 60)
 		}
 	}
 	go stream("stdout", stdout)
@@ -185,77 +404,34 @@ func (e *Executor) runStreamingCmd(ctx context.Context, send func(string, string
 	finish(0, nil)
 }
 
-func (e *Executor) upgradeSelf(ctx context.Context, rawURL, expectedSHA256 string, send func(string, string)) error {
+func (e *Executor) upgradeSelf(ctx context.Context, rawURL, expectedSHA256 string, send func(string, string, int)) error {
 	expected := strings.ToLower(strings.TrimSpace(expectedSHA256))
 	if len(expected) != 64 {
 		return errors.New("agent.upgrade requires a valid 64-hex sha256 digest")
 	}
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Host == "" {
-		return fmt.Errorf("invalid upgrade url %q", rawURL)
-	}
-	if parsed.Scheme != "https" && !(e.AllowInsecureDL && parsed.Scheme == "http") {
-		return fmt.Errorf("upgrade url must use https (got %q)", parsed.Scheme)
-	}
 	target := e.SelfBinaryPath
 	if target == "" {
+		var err error
 		target, err = os.Executable()
 		if err != nil {
 			return fmt.Errorf("resolve executable path: %w", err)
 		}
 	}
-	send("system", "downloading update from "+parsed.Host)
+	send("status", "downloading agent update", 25)
+	stagePath := target + ".stage"
+	defer os.Remove(stagePath)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
-	if err != nil {
+	if err := netguard.DownloadAtomic(ctx, rawURL, stagePath, expected, e.maxBytes(), e.AllowInsecureDL, 0o755); err != nil {
 		return err
 	}
-	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(req)
-	if err != nil {
+	send("status", "verifying executable header", 75)
+	if err := verifyExecutableHeader(stagePath); err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("upgrade download HTTP %d", resp.StatusCode)
-	}
-
-	dir := filepath.Dir(target)
-	tmpFile, err := os.CreateTemp(dir, ".subseek-upgrade-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmpFile, h), resp.Body); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-
-	got := hex.EncodeToString(h.Sum(nil))
-	if !bytes.Equal([]byte(got), []byte(expected)) {
-		return fmt.Errorf("sha256 mismatch: got %s want %s", got, expected)
-	}
-	if err := verifyExecutableHeader(tmpPath); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := os.Rename(stagePath, target); err != nil {
 		return fmt.Errorf("atomic replace failed: %w", err)
 	}
-	cleanup = false
-	send("stdout", "upgrade verified and installed sha256="+got)
+	send("stdout", "upgrade verified and installed sha256="+expected, 95)
 	return nil
 }
 
