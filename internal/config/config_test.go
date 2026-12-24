@@ -1,0 +1,61 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestConfigLoadSaveAndValidate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.yaml")
+	cfg := DefaultConfig()
+	cfg.ServerID = "node-1"
+	cfg.Token = "tok"
+	cfg.Secret = "sec"
+	cfg.MasterURL = "https://panel.example.com"
+	cfg.AgentDomain = "agent.example.com"
+	cfg.BackupMasterURLs = []string{"https://b1", "https://b2", "https://b3", "https://b4", "https://b5"}
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if err := SaveAtomic(path, cfg); err != nil {
+		t.Fatalf("SaveAtomic: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.ServerID != "node-1" || len(loaded.BackupMasterURLs) != 5 || loaded.AgentDomain != "agent.example.com" {
+		t.Fatalf("unexpected loaded config: %+v", loaded)
+	}
+
+	// Reject > 5 backups.
+	loaded.BackupMasterURLs = append(loaded.BackupMasterURLs, "https://b6")
+	if err := loaded.Validate(); err == nil {
+		t.Fatalf("expected error for 6 backup_master_urls")
+	}
+
+	// JSON load check.
+	jpath := filepath.Join(dir, "agent.json")
+	if err := os.WriteFile(jpath, []byte(`{"master_url":"https://m","token":"t","secret":"s","role":"lite_landing"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jcfg, err := Load(jpath)
+	if err != nil {
+		t.Fatalf("Load json: %v", err)
+	}
+	if err := jcfg.Validate(); err != nil {
+		t.Fatalf("Validate json: %v", err)
+	}
+	if err := CheckRoleGuard(jcfg.Role, "xray.start"); err == nil {
+		t.Fatalf("expected lite_landing to block xray.start")
+	}
+	if err := CheckRoleGuard("monitor_only", "xray.mode.switch"); err == nil {
+		t.Fatalf("expected monitor_only to block xray.mode.switch")
+	}
+	if err := CheckRoleGuard("full", "xray.mode.switch"); err != nil {
+		t.Fatalf("expected full role to allow xray.mode.switch: %v", err)
+	}
+}
