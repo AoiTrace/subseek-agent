@@ -149,7 +149,10 @@ func (ar *activeRelayRule) stop() {
 // byte counters, rate limiting, max_conns caps, sticky IP persistence,
 // multi-hop PROXY Protocol v1/v2 parsing/emission, TOA capability fallback, and UOA.
 type RelayEngine struct {
+	syncMu           sync.Mutex
 	mu               sync.Mutex
+	runtimeCtx       context.Context
+	runtimeCancel    context.CancelFunc
 	rules            map[string]*activeRelayRule
 	pendingDeltas    []protocol.ForwardTrafficDelta
 	ProbeTransparent func() (bool, error)
@@ -157,57 +160,241 @@ type RelayEngine struct {
 
 // NewRelayEngine constructs an empty userspace relay engine.
 func NewRelayEngine() *RelayEngine {
+	rctx, rcancel := context.WithCancel(context.Background())
 	return &RelayEngine{
-		rules: make(map[string]*activeRelayRule),
+		runtimeCtx:    rctx,
+		runtimeCancel: rcancel,
+		rules:         make(map[string]*activeRelayRule),
 	}
+}
+
+func (e *RelayEngine) ensureRuntimeCtx() context.Context {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.runtimeCtx == nil {
+		e.runtimeCtx, e.runtimeCancel = context.WithCancel(context.Background())
+	}
+	return e.runtimeCtx
 }
 
 func (e *RelayEngine) Kind() string { return EngineRelay }
 
-func (e *RelayEngine) Sync(ctx context.Context, rules []protocol.ForwardRule) error {
-	for _, r := range rules {
-		if r.Enabled {
-			if err := ValidateRule(r); err != nil {
-				return err
-			}
+func sameRelayRuleSpec(a, b protocol.ForwardRule) bool {
+	if a.ID != b.ID ||
+		a.ChainID != b.ChainID ||
+		a.HopIndex != b.HopIndex ||
+		a.UserPackageID != b.UserPackageID ||
+		normalizedProto(a.Protocol) != normalizedProto(b.Protocol) ||
+		normalizeListenHost(a.ListenAddr) != normalizeListenHost(b.ListenAddr) ||
+		a.ListenPort != b.ListenPort ||
+		a.EffectiveListenPortEnd() != b.EffectiveListenPortEnd() ||
+		a.TargetPort != b.TargetPort ||
+		a.TargetPortEnd != b.TargetPortEnd ||
+		a.SpeedLimitBPS != b.SpeedLimitBPS ||
+		a.MaxConns != b.MaxConns ||
+		a.EffectiveRealIPMode() != b.EffectiveRealIPMode() ||
+		a.AcceptProxyProtocol != b.AcceptProxyProtocol ||
+		a.UOAEnabled != b.UOAEnabled ||
+		a.StickyIP != b.StickyIP ||
+		a.StickyTTLSec != b.StickyTTLSec ||
+		a.TunnelID != b.TunnelID ||
+		a.Enabled != b.Enabled {
+		return false
+	}
+	ta := ruleTargets(a)
+	tb := ruleTargets(b)
+	if len(ta) != len(tb) {
+		return false
+	}
+	for i := range ta {
+		if ta[i] != tb[i] {
+			return false
 		}
 	}
+	return true
+}
 
-	e.mu.Lock()
-	old := e.rules
-	e.rules = make(map[string]*activeRelayRule, len(rules))
-	probeFn := e.ProbeTransparent
-	e.mu.Unlock()
+func normalizeListenHost(addr string) string {
+	if addr == "" {
+		return "0.0.0.0"
+	}
+	return addr
+}
 
-	for _, ar := range old {
-		ar.stop()
-	}
-	var drained []protocol.ForwardTrafficDelta
-	for _, ar := range old {
-		if d, ok := ar.snapshotDeltaAndReset(); ok && (d.UpBytes > 0 || d.DownBytes > 0 || len(d.ClientIPs) > 0) {
-			d.ActiveConns = 0
-			drained = append(drained, d)
-		}
-	}
-	if len(drained) > 0 {
-		e.mu.Lock()
-		e.pendingDeltas = append(e.pendingDeltas, drained...)
-		e.mu.Unlock()
-	}
+func isWildcardHost(addr string) bool {
+	return addr == "" || addr == "0.0.0.0" || addr == "::"
+}
 
+func listenAddrsOverlap(a, b string) bool {
+	na := normalizeListenHost(a)
+	nb := normalizeListenHost(b)
+	return na == nb || isWildcardHost(na) || isWildcardHost(nb)
+}
+
+func protosOverlap(a, b string) bool {
+	pa := normalizedProto(a)
+	pb := normalizedProto(b)
+	return pa == pb || pa == "both" || pb == "both"
+}
+
+func relayRulesOverlap(a, b protocol.ForwardRule) bool {
+	if !protosOverlap(a.Protocol, b.Protocol) {
+		return false
+	}
+	if !listenAddrsOverlap(a.ListenAddr, b.ListenAddr) {
+		return false
+	}
+	return a.ListenPort <= b.EffectiveListenPortEnd() && b.ListenPort <= a.EffectiveListenPortEnd()
+}
+
+func drainRuleDelta(ar *activeRelayRule) (protocol.ForwardTrafficDelta, bool) {
+	d, ok := ar.snapshotDeltaAndReset()
+	if !ok || (d.UpBytes == 0 && d.DownBytes == 0 && len(d.ClientIPs) == 0) {
+		return protocol.ForwardTrafficDelta{}, false
+	}
+	d.ActiveConns = 0
+	return d, true
+}
+
+func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) error {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
+	desired := make(map[string]protocol.ForwardRule, len(rules))
+	desiredOrder := make([]protocol.ForwardRule, 0, len(rules))
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
 		}
-		ar, err := startRelayRule(ctx, r, probeFn)
-		if err != nil {
-			_ = e.Close()
+		if err := ValidateRule(r); err != nil {
 			return err
 		}
-		e.mu.Lock()
-		e.rules[r.ID] = ar
-		e.mu.Unlock()
+		if _, dup := desired[r.ID]; !dup {
+			desiredOrder = append(desiredOrder, r)
+		}
+		desired[r.ID] = r
 	}
+
+	runtimeCtx := e.ensureRuntimeCtx()
+	e.mu.Lock()
+	oldRules := make(map[string]*activeRelayRule, len(e.rules))
+	for id, ar := range e.rules {
+		oldRules[id] = ar
+	}
+	probeFn := e.ProbeTransparent
+	e.mu.Unlock()
+
+	nextRules := make(map[string]*activeRelayRule, len(desired))
+	toStop := make(map[string]*activeRelayRule)
+	var toStart []protocol.ForwardRule
+
+	for id, ar := range oldRules {
+		if newRule, ok := desired[id]; ok && sameRelayRuleSpec(ar.rule, newRule) {
+			nextRules[id] = ar
+			continue
+		}
+		toStop[id] = ar
+	}
+	for _, r := range desiredOrder {
+		if _, kept := nextRules[r.ID]; kept {
+			continue
+		}
+		toStart = append(toStart, desired[r.ID])
+	}
+
+	var nonConflict []protocol.ForwardRule
+	var conflict []protocol.ForwardRule
+	conflictOldIDs := make(map[string]bool)
+	for _, r := range toStart {
+		hasConflict := false
+		for id, old := range toStop {
+			if id == r.ID || relayRulesOverlap(r, old.rule) {
+				hasConflict = true
+				conflictOldIDs[id] = true
+			}
+		}
+		if hasConflict {
+			conflict = append(conflict, r)
+		} else {
+			nonConflict = append(nonConflict, r)
+		}
+	}
+
+	// Phase A: bind & start all non-conflicting additions before stopping any old rule.
+	startedA := make([]*activeRelayRule, 0, len(nonConflict))
+	for _, r := range nonConflict {
+		ar, err := startRelayRule(runtimeCtx, r, probeFn)
+		if err != nil {
+			for _, s := range startedA {
+				s.stop()
+			}
+			return err
+		}
+		startedA = append(startedA, ar)
+		nextRules[r.ID] = ar
+	}
+
+	// Phase B: swap conflicting replacements, rolling back cleanly on any bind/start error.
+	var drained []protocol.ForwardTrafficDelta
+	stoppedB := make([]*activeRelayRule, 0, len(conflictOldIDs))
+	if len(conflict) > 0 {
+		for id, old := range toStop {
+			if !conflictOldIDs[id] {
+				continue
+			}
+			old.stop()
+			stoppedB = append(stoppedB, old)
+			if d, ok := drainRuleDelta(old); ok {
+				drained = append(drained, d)
+			}
+		}
+
+		startedB := make([]*activeRelayRule, 0, len(conflict))
+		for _, r := range conflict {
+			ar, err := startRelayRule(runtimeCtx, r, probeFn)
+			if err != nil {
+				for _, s := range startedB {
+					s.stop()
+				}
+				for _, s := range startedA {
+					s.stop()
+				}
+				// Restore previously running conflicting rules from their original specs.
+				e.mu.Lock()
+				if len(drained) > 0 {
+					e.pendingDeltas = append(e.pendingDeltas, drained...)
+				}
+				for _, old := range stoppedB {
+					if restored, rerr := startRelayRule(runtimeCtx, old.rule, probeFn); rerr == nil {
+						e.rules[old.rule.ID] = restored
+					} else {
+						delete(e.rules, old.rule.ID)
+					}
+				}
+				e.mu.Unlock()
+				return err
+			}
+			startedB = append(startedB, ar)
+			nextRules[r.ID] = ar
+		}
+	}
+
+	// Phase C: stop remaining removed/modified old rules and commit the new rule map.
+	for id, old := range toStop {
+		if conflictOldIDs[id] {
+			continue
+		}
+		old.stop()
+		if d, ok := drainRuleDelta(old); ok {
+			drained = append(drained, d)
+		}
+	}
+	e.mu.Lock()
+	if len(drained) > 0 {
+		e.pendingDeltas = append(e.pendingDeltas, drained...)
+	}
+	e.rules = nextRules
+	e.mu.Unlock()
 	return nil
 }
 
@@ -579,10 +766,18 @@ func (e *RelayEngine) Status() []protocol.ForwardRuleStatus {
 }
 
 func (e *RelayEngine) Close() error {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
 	e.mu.Lock()
 	rules := e.rules
+	cancel := e.runtimeCancel
 	e.rules = make(map[string]*activeRelayRule)
+	e.runtimeCtx = nil
+	e.runtimeCancel = nil
 	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	for _, ar := range rules {
 		ar.stop()
 	}

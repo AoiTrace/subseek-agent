@@ -14,7 +14,9 @@ import (
 	xprot "github.com/xtls/xray-core/common/protocol"
 	xserial "github.com/xtls/xray-core/common/serial"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // CmdRunner abstracts external service control commands for testing.
@@ -246,4 +248,54 @@ func (e *ExternalManager) QueryInboundStats(ctx context.Context, reset bool) (ma
 		result[parts[1]] = cur
 	}
 	return result, nil
+}
+
+// QueryOnlineIPs calls StatsService.GetAllOnlineUsers and GetStatsOnlineIpList,
+// returning online client IPs keyed by user email (including composite keys).
+// Gracefully returns nil when the external core does not support online IP RPCs.
+func (e *ExternalManager) QueryOnlineIPs(ctx context.Context) (map[string][]string, error) {
+	conn, err := e.dialGRPC()
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	sc := statscmd.NewStatsServiceClient(conn)
+	usersResp, err := sc.GetAllOnlineUsers(ctx, &statscmd.GetAllOnlineUsersRequest{})
+	if err != nil {
+		if code := status.Code(err); code == codes.Unimplemented || code == codes.NotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(usersResp.Users) == 0 {
+		return nil, nil
+	}
+
+	online := make(map[string][]string, len(usersResp.Users))
+	for _, rawName := range usersResp.Users {
+		statName := rawName
+		email := rawName
+		if strings.HasPrefix(rawName, "user>>>") {
+			email = strings.TrimSuffix(strings.TrimPrefix(rawName, "user>>>"), ">>>online")
+		} else {
+			statName = "user>>>" + rawName + ">>>online"
+		}
+		ipResp, ierr := sc.GetStatsOnlineIpList(ctx, &statscmd.GetStatsRequest{Name: statName})
+		if ierr != nil {
+			if code := status.Code(ierr); code == codes.Unimplemented || code == codes.NotFound {
+				continue
+			}
+			return online, ierr
+		}
+		if len(ipResp.Ips) == 0 {
+			continue
+		}
+		ips := make([]string, 0, len(ipResp.Ips))
+		for ip := range ipResp.Ips {
+			ips = append(ips, ip)
+		}
+		online[email] = ips
+	}
+	return online, nil
 }

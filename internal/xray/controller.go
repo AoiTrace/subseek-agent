@@ -2,8 +2,11 @@ package xray
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/AoiTrace/subseek-agent/internal/limiter"
@@ -21,6 +24,7 @@ type Controller struct {
 	mu            sync.Mutex
 	mode          string
 	configVersion int64
+	configHash    string
 	embedded      *EmbeddedManager
 	external      *ExternalManager
 	registry      *limiter.Registry
@@ -69,6 +73,13 @@ func (c *Controller) ConfigVersion() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.configVersion
+}
+
+// ConfigHash returns the latest successfully applied config SHA-256 hash.
+func (c *Controller) ConfigHash() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.configHash
 }
 
 // Status reports mode, running state, active connections, and distinct online users.
@@ -272,18 +283,39 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 		if err != nil {
 			return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Error: err.Error()}
 		}
+		hash := strings.TrimSpace(req.ConfigHash)
+		if hash == "" {
+			sum := sha256.Sum256(rawCfg)
+			hash = hex.EncodeToString(sum[:])
+		}
 		c.mu.Lock()
 		c.lastJSON = append([]byte(nil), rawCfg...)
 		if ver > 0 {
 			c.configVersion = ver
 		}
+		c.configHash = hash
 		c.mu.Unlock()
-		return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, Applied: 1}
+		return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: hash, Applied: 1}
+	}
+
+	c.mu.Lock()
+	haveVer := c.configVersion
+	haveHash := c.configHash
+	c.mu.Unlock()
+	running := mode != ModeEmbedded || emb.IsRunning()
+	if !running || (req.BaseVersion > 0 && haveVer != req.BaseVersion) {
+		return wproto.XrayConfigSyncResultPayload{
+			OK:           false,
+			Version:      haveVer,
+			ConfigHash:   haveHash,
+			NeedFullSync: true,
+			Error:        fmt.Sprintf("baseline mismatch: have=%d want=%d running=%v", haveVer, req.BaseVersion, running),
+		}
 	}
 
 	d := req.Delta
 	if d == nil {
-		return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, Applied: 0}
+		return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: haveHash, Applied: 0}
 	}
 
 	applied := 0
@@ -387,12 +419,16 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 			}
 		}
 	}
+	c.mu.Lock()
 	if ver > 0 {
-		c.mu.Lock()
 		c.configVersion = ver
-		c.mu.Unlock()
 	}
-	return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, Applied: applied}
+	if h := strings.TrimSpace(req.ConfigHash); h != "" {
+		c.configHash = h
+	}
+	curHash := c.configHash
+	c.mu.Unlock()
+	return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: curHash, Applied: applied}
 }
 
 // ScanInbounds returns active inbounds for lossless migration/adoption.

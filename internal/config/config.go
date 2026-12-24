@@ -42,6 +42,7 @@ type Config struct {
 	ForwardEngine         string   `yaml:"forward_engine" json:"forward_engine"` // auto | nftables | iptables | relay
 	TLSInsecureSkipVerify bool     `yaml:"tls_insecure_skip_verify" json:"tls_insecure_skip_verify"`
 	StateFile             string   `yaml:"state_file" json:"state_file"`
+	StatsQueuePath        string   `yaml:"stats_queue_path" json:"stats_queue_path"`
 	LogLevel              string   `yaml:"log_level" json:"log_level"`
 	LogFile               string   `yaml:"log_file" json:"log_file"`
 }
@@ -116,6 +117,8 @@ func (c *Config) ApplyEnv() {
 	setStr(&c.XrayConfDir, "SUBSEEK_AGENT_XRAY_CONFDIR")
 	setStr(&c.GeoDataDir, "SUBSEEK_AGENT_GEODATA_DIR")
 	setStr(&c.ForwardEngine, "SUBSEEK_AGENT_FORWARD_ENGINE")
+	setStr(&c.StateFile, "SUBSEEK_AGENT_STATE_FILE")
+	setStr(&c.StatsQueuePath, "SUBSEEK_AGENT_STATS_QUEUE")
 	setStr(&c.LogFile, "SUBSEEK_AGENT_LOG_FILE")
 	if v := os.Getenv("SUBSEEK_AGENT_BACKUP_URLS"); v != "" {
 		parts := strings.Split(v, ",")
@@ -132,6 +135,18 @@ func (c *Config) ApplyEnv() {
 			c.HeartbeatIntervalSec = n
 		}
 	}
+}
+
+// EffectiveStatsQueuePath returns the configured stats queue persistence path,
+// defaulting to stats_queue.json alongside StateFile when unset.
+func (c *Config) EffectiveStatsQueuePath() string {
+	if q := strings.TrimSpace(c.StatsQueuePath); q != "" {
+		return q
+	}
+	if s := strings.TrimSpace(c.StateFile); s != "" {
+		return filepath.Join(filepath.Dir(s), "stats_queue.json")
+	}
+	return ""
 }
 
 // Validate checks configuration invariants before startup.

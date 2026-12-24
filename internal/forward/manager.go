@@ -11,13 +11,15 @@ import (
 // Manager orchestrates automatic detection and fallback:
 // nftables -> iptables -> userspace relay.
 type Manager struct {
-	mu        sync.Mutex
-	preferred string
-	active    Engine
-	LookPath  func(string) (string, error)
-	NFT       *NFTablesEngine
-	IPT       *IPTablesEngine
-	Relay     *RelayEngine
+	mu            sync.Mutex
+	runtimeCtx    context.Context
+	runtimeCancel context.CancelFunc
+	preferred     string
+	active        Engine
+	LookPath      func(string) (string, error)
+	NFT           *NFTablesEngine
+	IPT           *IPTablesEngine
+	Relay         *RelayEngine
 }
 
 // NewManager constructs a forwarding Manager with preferred engine ("auto" by default).
@@ -25,12 +27,15 @@ func NewManager(preferred string) *Manager {
 	if preferred == "" {
 		preferred = EngineAuto
 	}
+	rctx, rcancel := context.WithCancel(context.Background())
 	return &Manager{
-		preferred: preferred,
-		LookPath:  exec.LookPath,
-		NFT:       &NFTablesEngine{},
-		IPT:       &IPTablesEngine{},
-		Relay:     NewRelayEngine(),
+		runtimeCtx:    rctx,
+		runtimeCancel: rcancel,
+		preferred:     preferred,
+		LookPath:      exec.LookPath,
+		NFT:           &NFTablesEngine{},
+		IPT:           &IPTablesEngine{},
+		Relay:         NewRelayEngine(),
 	}
 }
 
@@ -79,13 +84,15 @@ func (m *Manager) ActiveEngine() string {
 }
 
 // Sync tries candidate engines in priority order and falls back gracefully on failure.
-func (m *Manager) Sync(ctx context.Context, req protocol.ForwardSyncPayload) protocol.ForwardStatusPayload {
+// Active forwarding rules use the Manager's internal runtime lifecycle context rather
+// than the transient command ctx so control-plane reconnects never drop data-plane traffic.
+func (m *Manager) Sync(_ context.Context, req protocol.ForwardSyncPayload) protocol.ForwardStatusPayload {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	var lastErr error
 	for _, eng := range m.candidates(req.EffectiveEngine()) {
-		if err := eng.Sync(ctx, req.Rules); err != nil {
+		if err := eng.Sync(m.runtimeCtx, req.Rules); err != nil {
 			lastErr = err
 			continue
 		}
@@ -142,12 +149,16 @@ func (m *Manager) DeltaAndReset() []protocol.ForwardTrafficDelta {
 	return nil
 }
 
-// Close tears down the active engine.
+// Close tears down the active engine and cancels the Manager's runtime lifecycle context.
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	eng := m.active
+	cancel := m.runtimeCancel
 	m.active = nil
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if eng != nil {
 		return eng.Close()
 	}

@@ -472,6 +472,22 @@ func TestRelayEnginePreservesDeltasAcrossResync(t *testing.T) {
 	}
 	_ = conn.Close()
 
+	// Wait for r1's handler goroutine to finish recording teardown counters
+	// now that diff-based Sync keeps unchanged rule r1 running without stopping it.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		var active int64
+		for _, st := range eng.Status() {
+			if st.ID == "r1" {
+				active = st.ActiveConns
+			}
+		}
+		if active == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Re-sync adding a second rule before DeltaAndReset is called.
 	r2 := protocol.ForwardRule{
 		ID: "r2", ChainID: "c2", Protocol: "tcp", ListenAddr: "127.0.0.1",

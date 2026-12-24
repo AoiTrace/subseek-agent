@@ -65,3 +65,29 @@ func TestConfigLoadSaveAndValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestEffectiveStatsQueuePathAndEnvOverride(t *testing.T) {
+	cfg := DefaultConfig()
+	wantDefault := filepath.Join(filepath.Dir(cfg.StateFile), "stats_queue.json")
+	if got := cfg.EffectiveStatsQueuePath(); got != wantDefault {
+		t.Fatalf("default EffectiveStatsQueuePath() = %q, want %q", got, wantDefault)
+	}
+
+	cfg.StateFile = "  "
+	cfg.StatsQueuePath = "  "
+	if got := cfg.EffectiveStatsQueuePath(); got != "" {
+		t.Fatalf("empty StateFile/StatsQueuePath should return empty path, got %q", got)
+	}
+
+	t.Setenv("SUBSEEK_AGENT_STATE_FILE", "/custom/state/node.json")
+	cfg.ApplyEnv()
+	if got, want := cfg.EffectiveStatsQueuePath(), filepath.Join("/custom/state", "stats_queue.json"); got != want {
+		t.Fatalf("state_file env fallback = %q, want %q", got, want)
+	}
+
+	t.Setenv("SUBSEEK_AGENT_STATS_QUEUE", "/override/queue.json")
+	cfg.ApplyEnv()
+	if got := cfg.EffectiveStatsQueuePath(); got != "/override/queue.json" {
+		t.Fatalf("stats_queue env override = %q, want %q", got, "/override/queue.json")
+	}
+}

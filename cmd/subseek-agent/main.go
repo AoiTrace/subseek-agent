@@ -281,7 +281,13 @@ func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
 		}
 	} else if a.xrayCtrl.Mode() == xray.ModeExternal && a.xrayCtrl.External() != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if inbTraffic, err := a.xrayCtrl.External().QueryInboundStats(ctx, true); err == nil && len(inbTraffic) > 0 {
+		ext := a.xrayCtrl.External()
+		userTraffic, uerr := ext.QueryUserStats(ctx, true)
+		online, _ := ext.QueryOnlineIPs(ctx)
+		if uerr == nil && (len(userTraffic) > 0 || len(online) > 0) {
+			userDeltas = mergeStatsUserDeltas(userDeltas, userTraffic, online)
+		}
+		if inbTraffic, err := ext.QueryInboundStats(ctx, true); err == nil && len(inbTraffic) > 0 {
 			inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(inbTraffic))
 			for tag, td := range inbTraffic {
 				inboundDeltas = append(inboundDeltas, protocol.InboundTrafficDelta{
@@ -561,10 +567,12 @@ func run(args []string) error {
 		Capabilities:          rt.capabilities(),
 		MetricsProvider:       rt.collector.Collect,
 		StatsProvider:         rt.buildStatsReport,
+		StatsQueuePath:        cfg.EffectiveStatsQueuePath(),
 		XrayStatusFn: func() (string, bool, int, int) {
 			return rt.xrayCtrl.Status(ctx)
 		},
 		ConfigVersionFn: rt.xrayCtrl.ConfigVersion,
+		ConfigHashFn:    rt.xrayCtrl.ConfigHash,
 		OnRegisterAck: func(info control.RegisterAckInfo) {
 			if info.ServerID > 0 {
 				rt.cfg.ServerID = info.ServerID

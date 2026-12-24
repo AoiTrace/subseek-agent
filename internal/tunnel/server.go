@@ -254,17 +254,22 @@ func (ts *TunnelServer) handleControlConn(conn net.Conn) {
 	}
 
 	sess := newServerSession(conn)
-	if err := sess.mux.writeFrame(frameAuthOK, 0, nil); err != nil {
-		sess.close()
-		return
-	}
-	if prev := ts.activeSess.Swap(sess); prev != nil {
-		prev.close()
-	}
+	// Publish the active session before replying with frameAuthOK so clients
+	// dialing bind_forwards immediately after handshake never observe a nil session.
+	prev := ts.activeSess.Swap(sess)
 	defer func() {
 		ts.activeSess.CompareAndSwap(sess, nil)
 		sess.close()
 	}()
+	if err := sess.mux.writeFrame(frameAuthOK, 0, nil); err != nil {
+		if prev != nil {
+			ts.activeSess.CompareAndSwap(sess, prev)
+		}
+		return
+	}
+	if prev != nil {
+		prev.close()
+	}
 
 	stopWatch := context.AfterFunc(ts.ctx, func() { sess.close() })
 	defer stopWatch()

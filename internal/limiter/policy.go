@@ -46,24 +46,21 @@ func PolicyFromProtocol(p protocol.UserRateLimitPolicy) UserPolicy {
 // EffectiveSpeedBPS returns the active speed cap (bytes/sec) at instant now.
 // Semantics:
 //   - If TempUntilUnix > 0 and now < TempUntilUnix:
-//     return TempSpeedLimitBPS if > 0, else SpeedLimitBPS.
-//   - If TempUntilUnix > 0 and now >= TempUntilUnix (expired):
-//     if TempSpeedLimitBPS > 0, revert to base SpeedLimitBPS; else revert to 0 (unlimited).
-//   - Otherwise return SpeedLimitBPS.
+//     when TempSpeedLimitBPS > 0, return the stricter positive limit between
+//     SpeedLimitBPS and TempSpeedLimitBPS; otherwise return SpeedLimitBPS.
+//   - Otherwise (no temp limit or expired), ALWAYS restore base SpeedLimitBPS.
 func (p UserPolicy) EffectiveSpeedBPS(now time.Time) int64 {
-	if p.TempUntilUnix > 0 {
-		if now.Unix() < p.TempUntilUnix {
-			if p.TempSpeedLimitBPS > 0 {
-				return p.TempSpeedLimitBPS
-			}
-			return maxInt64(p.SpeedLimitBPS, 0)
-		}
+	base := maxInt64(p.SpeedLimitBPS, 0)
+	if p.TempUntilUnix > 0 && now.Unix() < p.TempUntilUnix {
 		if p.TempSpeedLimitBPS > 0 {
-			return maxInt64(p.SpeedLimitBPS, 0)
+			if base > 0 && base < p.TempSpeedLimitBPS {
+				return base
+			}
+			return p.TempSpeedLimitBPS
 		}
-		return 0
+		return base
 	}
-	return maxInt64(p.SpeedLimitBPS, 0)
+	return base
 }
 
 func maxInt64(a, b int64) int64 {

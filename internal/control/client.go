@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -64,12 +65,16 @@ type ClientConfig struct {
 
 	MetricsProvider func() protocol.SystemMetrics
 	StatsProvider   func() *protocol.StatsReportPayload
+	StatsQueuePath  string
 	XrayStatusFn    func() (mode string, running bool, activeConns int, onlineUsers int)
 	ConfigVersionFn func() int64
+	ConfigHashFn    func() string
 	OnRegisterAck   func(RegisterAckInfo)
 	Handler         CommandHandler
 	OnError         func(error)
 }
+
+const maxPendingStats = 512
 
 // Client manages resilient control-plane connectivity in ws, http, or pull mode.
 type Client struct {
@@ -88,6 +93,11 @@ type Client struct {
 	hbInterval    time.Duration
 	statsInterval time.Duration
 	pullInterval  time.Duration
+
+	instanceID   string
+	reportSeq    atomic.Uint64
+	statsMu      sync.Mutex
+	pendingStats []*protocol.StatsReportPayload
 
 	seq    atomic.Uint64
 	wsMu   sync.Mutex
@@ -130,7 +140,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		InsecureSkipVerify: cfg.TLSInsecureSkipVerify,
 	}
 	transport := &http.Transport{TLSClientConfig: tlsCfg}
-	return &Client{
+	instanceID, err := protocol.GenerateNonce()
+	if err != nil {
+		instanceID = strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	cli := &Client{
 		cfg:           cfg,
 		endpoints:     eps,
 		backoff:       NewBackoff(),
@@ -142,6 +156,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		hbInterval:    cfg.HeartbeatInterval,
 		statsInterval: cfg.StatsInterval,
 		pullInterval:  cfg.PullInterval,
+		instanceID:    instanceID,
 		httpCli: &http.Client{
 			Timeout:   cfg.HTTPTimeout,
 			Transport: transport,
@@ -151,7 +166,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			HandshakeTimeout: cfg.HTTPTimeout,
 		},
 		outCh: make(chan protocol.Envelope, 128),
-	}, nil
+	}
+	cli.loadStatsQueue()
+	return cli, nil
 }
 
 // Endpoints exposes the ordered endpoint manager.
@@ -174,6 +191,121 @@ func (c *Client) ConfigVersion() int64 {
 	c.cfgMu.RLock()
 	defer c.cfgMu.RUnlock()
 	return c.configVersion
+}
+
+// ConfigHash returns the current tracked config hash if provided.
+func (c *Client) ConfigHash() string {
+	if c.cfg.ConfigHashFn != nil {
+		return c.cfg.ConfigHashFn()
+	}
+	return ""
+}
+
+// PendingStatsCount returns the number of unacknowledged stats reports in the delivery queue.
+func (c *Client) PendingStatsCount() int {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	return len(c.pendingStats)
+}
+
+func (c *Client) enqueueStats(p *protocol.StatsReportPayload) *protocol.StatsReportPayload {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if cp.ReportID == "" {
+		cp.ReportID = fmt.Sprintf("%s-%d", c.instanceID, c.reportSeq.Add(1))
+	}
+	c.statsMu.Lock()
+	if len(c.pendingStats) >= maxPendingStats {
+		drop := len(c.pendingStats) - maxPendingStats + 1
+		c.pendingStats = append([]*protocol.StatsReportPayload(nil), c.pendingStats[drop:]...)
+	}
+	c.pendingStats = append(c.pendingStats, &cp)
+	c.saveStatsQueueLocked()
+	c.statsMu.Unlock()
+	return &cp
+}
+
+func (c *Client) ackStats(reportID string) {
+	if reportID == "" {
+		return
+	}
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	idx := -1
+	for i, item := range c.pendingStats {
+		if item.ReportID == reportID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	c.pendingStats = append(c.pendingStats[:idx], c.pendingStats[idx+1:]...)
+	c.saveStatsQueueLocked()
+}
+
+func (c *Client) snapshotPendingStats() []*protocol.StatsReportPayload {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	if len(c.pendingStats) == 0 {
+		return nil
+	}
+	out := make([]*protocol.StatsReportPayload, len(c.pendingStats))
+	copy(out, c.pendingStats)
+	return out
+}
+
+func (c *Client) loadStatsQueue() {
+	path := strings.TrimSpace(c.cfg.StatsQueuePath)
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var items []*protocol.StatsReportPayload
+	if err := json.Unmarshal(data, &items); err != nil {
+		return
+	}
+	if len(items) > maxPendingStats {
+		items = items[len(items)-maxPendingStats:]
+	}
+	c.statsMu.Lock()
+	c.pendingStats = items
+	c.statsMu.Unlock()
+}
+
+func (c *Client) saveStatsQueueLocked() {
+	path := strings.TrimSpace(c.cfg.StatsQueuePath)
+	if path == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	data, err := json.Marshal(c.pendingStats)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func (c *Client) newStatsEnvelope(payload *protocol.StatsReportPayload) (protocol.Envelope, error) {
+	id, err := protocol.GenerateNonce()
+	if err != nil {
+		return protocol.Envelope{}, err
+	}
+	return protocol.NewEnvelope(id, protocol.TypeStatsReport, c.ServerID(), c.seq.Add(1), "", payload)
 }
 
 // SetConfigVersion updates the locally stored config version.
@@ -297,6 +429,7 @@ func (c *Client) buildRegisterEnvelope() (protocol.Envelope, error) {
 		Hostname:      host,
 		Capabilities:  c.cfg.Capabilities,
 		ConfigVersion: c.ConfigVersion(),
+		ConfigHash:    c.ConfigHash(),
 	})
 }
 
@@ -328,6 +461,7 @@ func (c *Client) buildHeartbeatEnvelope() (protocol.Envelope, error) {
 		XrayRunning:   running,
 		XrayMode:      mode,
 		ConfigVersion: c.ConfigVersion(),
+		ConfigHash:    c.ConfigHash(),
 		ActiveConns:   activeConns,
 		OnlineUsers:   onlineUsers,
 	})
@@ -435,6 +569,16 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 		defer hbTicker.Stop()
 		stTicker := time.NewTicker(stDur)
 		defer stTicker.Stop()
+		for _, pending := range c.snapshotPendingStats() {
+			env, err := c.newStatsEnvelope(pending)
+			if err != nil {
+				continue
+			}
+			if err := writeEnv(env); err != nil {
+				errCh <- err
+				return
+			}
+		}
 		for {
 			select {
 			case <-sessCtx.Done():
@@ -461,8 +605,8 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 				if payload == nil {
 					continue
 				}
-				id, _ := protocol.GenerateNonce()
-				env, err := protocol.NewEnvelope(id, protocol.TypeStatsReport, c.ServerID(), c.seq.Add(1), "", payload)
+				queued := c.enqueueStats(payload)
+				env, err := c.newStatsEnvelope(queued)
 				if err == nil {
 					if err := writeEnv(env); err != nil {
 						errCh <- err
@@ -504,6 +648,21 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 					TrafficLimitBytes:    ack.TrafficLimitBytes,
 					NeedConfigSync:       ack.NeedConfigSync,
 				})
+				continue
+			}
+			if env.Type == protocol.TypeStatsReportAck {
+				ack, err := protocol.DecodePayload[protocol.StatsReportAckPayload](env)
+				if err != nil {
+					c.reportErr(fmt.Errorf("invalid stats.report_ack: %w", err))
+					continue
+				}
+				rid := strings.TrimSpace(ack.ReportID)
+				if rid == "" {
+					rid = strings.TrimSpace(env.ReplyTo)
+				}
+				if ack.OK && rid != "" {
+					c.ackStats(rid)
+				}
 				continue
 			}
 			if c.cfg.Handler != nil {
@@ -579,23 +738,23 @@ func (c *Client) runHTTPLoop(ctx context.Context) error {
 }
 
 func (c *Client) pushStats(ctx context.Context, path string) {
-	if c.cfg.StatsProvider == nil {
-		return
+	if c.cfg.StatsProvider != nil {
+		if payload := c.cfg.StatsProvider(); payload != nil {
+			c.enqueueStats(payload)
+		}
 	}
-	payload := c.cfg.StatsProvider()
-	if payload == nil {
-		return
-	}
-	id, _ := protocol.GenerateNonce()
-	env, err := protocol.NewEnvelope(id, protocol.TypeStatsReport, c.ServerID(), c.seq.Add(1), "", payload)
-	if err != nil {
-		return
-	}
-	if err := c.postEnvelope(ctx, c.endpoints.Current(), path, env); err != nil {
-		c.endpoints.RecordFailure()
-		c.reportErr(err)
-	} else {
+	for _, pending := range c.snapshotPendingStats() {
+		env, err := c.newStatsEnvelope(pending)
+		if err != nil {
+			return
+		}
+		if err := c.postEnvelope(ctx, c.endpoints.Current(), path, env); err != nil {
+			c.endpoints.RecordFailure()
+			c.reportErr(err)
+			return
+		}
 		c.endpoints.RecordSuccess()
+		c.ackStats(pending.ReportID)
 	}
 }
 

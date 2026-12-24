@@ -166,8 +166,32 @@ func TestDynamicRateHotSwitchAndTempExpiration(t *testing.T) {
 		t.Fatalf("expected active temp limit 1024, got %d", got)
 	}
 	now = now.Add(31 * time.Second)
-	if got := reg.EffectiveSpeedBPS("temp"); got != 0 {
-		t.Fatalf("expected expired temp limit to revert to 0, got %d", got)
+	if got := reg.EffectiveSpeedBPS("temp"); got != 1024 {
+		t.Fatalf("expected expired legacy temp limit to restore base 1024, got %d", got)
+	}
+
+	const mbps50 = 50 * 1024 * 1024 / 8
+	const mbps5 = 5 * 1024 * 1024 / 8
+	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
+		{Email: "temp50to5", SpeedLimitBPS: mbps50, TempSpeedLimitBPS: mbps5, TempUntilUnix: now.Unix() + 60},
+	}, nil)
+	if got := reg.EffectiveSpeedBPS("temp50to5"); got != mbps5 {
+		t.Fatalf("expected active temp override %d, got %d", mbps5, got)
+	}
+	now = now.Add(61 * time.Second)
+	if got := reg.EffectiveSpeedBPS("temp50to5"); got != mbps50 {
+		t.Fatalf("expected revert to base %d, got %d", mbps50, got)
+	}
+
+	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{
+		{Email: "baseStricter", SpeedLimitBPS: mbps5, TempSpeedLimitBPS: mbps50, TempUntilUnix: now.Unix() + 60},
+	}, nil)
+	if got := reg.EffectiveSpeedBPS("baseStricter"); got != mbps5 {
+		t.Fatalf("expected stricter base %d to win over looser temp %d, got %d", mbps5, mbps50, got)
+	}
+	now = now.Add(61 * time.Second)
+	if got := reg.EffectiveSpeedBPS("baseStricter"); got != mbps5 {
+		t.Fatalf("expected base %d after expiry, got %d", mbps5, got)
 	}
 
 	reg.ApplyPolicies(false, []protocol.UserRateLimitPolicy{

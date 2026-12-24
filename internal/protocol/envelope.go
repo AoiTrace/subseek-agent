@@ -54,6 +54,7 @@ const (
 	TypeAgentLogsResult      = "agent.logs_result"
 
 	TypeAgentRegisterAck = "agent.register_ack"
+	TypeStatsReportAck   = "stats.report_ack"
 	TypeXrayModeSwitch   = "xray.mode.switch"
 	TypeXrayConfigSync   = "xray.config.sync"
 	TypeXrayInboundsScan = "xray.inbounds.scan"
@@ -192,6 +193,7 @@ type AgentRegisterPayload struct {
 	Hostname      string   `json:"hostname"`
 	Capabilities  []string `json:"capabilities"`
 	ConfigVersion int64    `json:"config_version"`
+	ConfigHash    string   `json:"config_hash,omitempty"`
 }
 
 // AgentRegisterAckPayload matches Master agent.register_ack schema.
@@ -251,6 +253,7 @@ type AgentHeartbeatPayload struct {
 	XrayRunning   bool    `json:"xray_running"`
 	XrayMode      string  `json:"xray_mode"`
 	ConfigVersion int64   `json:"config_version"`
+	ConfigHash    string  `json:"config_hash,omitempty"`
 	ActiveConns   int     `json:"active_conns"`
 	OnlineUsers   int     `json:"online_users"`
 }
@@ -296,12 +299,19 @@ type ForwardTrafficDelta struct {
 
 // StatsReportPayload matches Master StatsReportPayload schema.
 type StatsReportPayload struct {
+	ReportID      string                `json:"report_id,omitempty"`
 	WindowStart   int64                 `json:"window_start"`
 	WindowEnd     int64                 `json:"window_end"`
 	UserDeltas    []UserTrafficDelta    `json:"user_deltas"`
 	InboundDeltas []InboundTrafficDelta `json:"inbound_deltas,omitempty"`
 	ForwardDeltas []ForwardTrafficDelta `json:"forward_deltas,omitempty"`
 	NICDelta      NICDelta              `json:"nic_delta"`
+}
+
+// StatsReportAckPayload confirms durable ingestion of a stats.report window.
+type StatsReportAckPayload struct {
+	ReportID string `json:"report_id"`
+	OK       bool   `json:"ok"`
 }
 
 // XrayModeSwitchPayload switches runtime between "embedded" and "external".
@@ -370,11 +380,13 @@ type XrayConfigDelta struct {
 
 // XrayConfigSyncPayload synchronizes full config or incremental deltas.
 type XrayConfigSyncPayload struct {
-	Mode       string           `json:"mode"` // "full" | "delta"
-	Version    FlexInt64        `json:"version,omitempty"`
-	FullConfig json.RawMessage  `json:"full_config,omitempty"`
-	ConfigJSON json.RawMessage  `json:"config_json,omitempty"`
-	Delta      *XrayConfigDelta `json:"delta,omitempty"`
+	Mode        string           `json:"mode"` // "full" | "delta"
+	BaseVersion int64            `json:"base_version,omitempty"`
+	Version     FlexInt64        `json:"version,omitempty"`
+	ConfigHash  string           `json:"config_hash,omitempty"`
+	FullConfig  json.RawMessage  `json:"full_config,omitempty"`
+	ConfigJSON  json.RawMessage  `json:"config_json,omitempty"`
+	Delta       *XrayConfigDelta `json:"delta,omitempty"`
 }
 
 func (p XrayConfigSyncPayload) EffectiveFullConfig() json.RawMessage {
@@ -386,10 +398,12 @@ func (p XrayConfigSyncPayload) EffectiveFullConfig() json.RawMessage {
 
 // XrayConfigSyncResultPayload reports config sync application status.
 type XrayConfigSyncResultPayload struct {
-	OK      bool   `json:"ok"`
-	Version int64  `json:"version,omitempty"`
-	Applied int    `json:"applied"`
-	Error   string `json:"error,omitempty"`
+	OK           bool   `json:"ok"`
+	Version      int64  `json:"version,omitempty"`
+	ConfigHash   string `json:"config_hash,omitempty"`
+	NeedFullSync bool   `json:"need_full_sync,omitempty"`
+	Applied      int    `json:"applied"`
+	Error        string `json:"error,omitempty"`
 }
 
 // XrayInboundsScanPayload triggers a live inbound scan for lossless adoption.

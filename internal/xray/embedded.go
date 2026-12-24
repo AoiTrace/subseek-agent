@@ -2,9 +2,10 @@ package xray
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,14 +30,17 @@ import (
 	"github.com/xtls/xray-core/infra/conf/serial"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/anytls"
+	hysteriaaccount "github.com/xtls/xray-core/proxy/hysteria/account"
 	"github.com/xtls/xray-core/proxy/mieru"
 	"github.com/xtls/xray-core/proxy/naive"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
+	"github.com/xtls/xray-core/proxy/shadowsocks_2022"
 	"github.com/xtls/xray-core/proxy/snell"
 	"github.com/xtls/xray-core/proxy/ssh"
 	"github.com/xtls/xray-core/proxy/trojan"
 	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vmess"
+	"github.com/xtls/xray-core/proxy/wireguard"
 )
 
 var (
@@ -484,17 +488,77 @@ func buildUserAccount(cred wproto.UserCredential) (*xserial.TypedMessage, error)
 			return nil, err
 		}
 		return xserial.ToTypedMessage(&trojan.Account{Password: a.Password}), nil
-	case "shadowsocks":
+	case "shadowsocks", "shadowsocks_2022", "ss2022":
 		var a struct {
 			Password   string `json:"password"`
+			Key        string `json:"key"`
 			CipherType string `json:"method"`
 		}
 		if err := json.Unmarshal(cred.Account, &a); err != nil {
 			return nil, err
 		}
+		secret := a.Key
+		if secret == "" {
+			secret = a.Password
+		}
+		method := strings.ToLower(strings.TrimSpace(a.CipherType))
+		if protoName == "shadowsocks_2022" || protoName == "ss2022" || method == "" || strings.HasPrefix(method, "2022-") {
+			return xserial.ToTypedMessage(&shadowsocks_2022.Account{
+				Key: deriveSS2022Key(secret, method),
+			}), nil
+		}
 		return xserial.ToTypedMessage(&shadowsocks.Account{
-			Password:   a.Password,
-			CipherType: parseSSCipher(a.CipherType),
+			Password:   secret,
+			CipherType: parseSSCipher(method),
+		}), nil
+	case "hysteria", "hysteria2":
+		var a struct {
+			Auth     string `json:"auth"`
+			Password string `json:"password"`
+		}
+		if err := json.Unmarshal(cred.Account, &a); err != nil {
+			return nil, err
+		}
+		auth := a.Auth
+		if auth == "" {
+			auth = a.Password
+		}
+		return xserial.ToTypedMessage(&hysteriaaccount.Account{Auth: auth}), nil
+	case "wireguard":
+		var a struct {
+			PublicKey    string          `json:"publicKey"`
+			PreSharedKey string          `json:"preSharedKey"`
+			AllowedIPs   []string        `json:"allowedIPs"`
+			KeepAlive    json.RawMessage `json:"keepAlive"`
+		}
+		if err := json.Unmarshal(cred.Account, &a); err != nil {
+			return nil, err
+		}
+		pubKey := a.PublicKey
+		if pubKey != "" {
+			parsed, err := conf.ParseWireGuardKey(pubKey)
+			if err != nil {
+				return nil, fmt.Errorf("wireguard publicKey: %w", err)
+			}
+			pubKey = parsed
+		}
+		psk := a.PreSharedKey
+		if psk != "" {
+			parsed, err := conf.ParseWireGuardKey(psk)
+			if err != nil {
+				return nil, fmt.Errorf("wireguard preSharedKey: %w", err)
+			}
+			psk = parsed
+		}
+		keepAlive := strings.Trim(strings.TrimSpace(string(a.KeepAlive)), `"`)
+		if keepAlive == "null" {
+			keepAlive = ""
+		}
+		return xserial.ToTypedMessage(&wireguard.PeerConfig{
+			PublicKey:    pubKey,
+			PreSharedKey: psk,
+			AllowedIps:   a.AllowedIPs,
+			KeepAlive:    keepAlive,
 		}), nil
 	case "anytls":
 		var a struct {
@@ -564,6 +628,26 @@ func buildMemoryUser(cred wproto.UserCredential) (*xprot.MemoryUser, error) {
 		Account: acct,
 	}
 	return u.ToMemoryUser()
+}
+
+func deriveSS2022Key(secret, method string) string {
+	keyLen := 0
+	switch strings.ToLower(strings.TrimSpace(method)) {
+	case "2022-blake3-aes-128-gcm":
+		keyLen = 16
+	case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+		keyLen = 32
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(secret); err == nil {
+		if (keyLen > 0 && len(decoded) == keyLen) || (keyLen == 0 && (len(decoded) == 16 || len(decoded) == 32)) {
+			return secret
+		}
+	}
+	if keyLen > 0 {
+		sum := sha256.Sum256([]byte("subseek-ss2022:" + secret))
+		return base64.StdEncoding.EncodeToString(sum[:keyLen])
+	}
+	return secret
 }
 
 func parseSSCipher(method string) shadowsocks.CipherType {
