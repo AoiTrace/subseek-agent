@@ -57,8 +57,8 @@ func BuildNFTablesRuleset(rules []protocol.ForwardRule) (string, error) {
 		if err := ValidateRule(r); err != nil {
 			return "", err
 		}
-		if r.ProxyProtocol != "" || r.SpeedLimitBPS > 0 {
-			return "", fmt.Errorf("rule %s: proxy_protocol/speed_limit requires relay engine", r.ID)
+		if ruleRequiresRelay(r) {
+			return "", fmt.Errorf("rule %s: requires userspace relay engine", r.ID)
 		}
 		targets := ruleTargets(r)
 		ip := net.ParseIP(targets[0])

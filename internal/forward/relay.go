@@ -2,12 +2,12 @@ package forward
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"net"
+	"net/netip"
+	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,56 +16,7 @@ import (
 	"github.com/AoiTrace/subseek-agent/internal/protocol"
 )
 
-var proxyV2Sig = []byte{0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A}
-
-// EncodeProxyProtocolV1 builds a PROXY Protocol v1 header line for TCP connections.
-func EncodeProxyProtocolV1(src, dst net.Addr) ([]byte, error) {
-	st, ok1 := src.(*net.TCPAddr)
-	dt, ok2 := dst.(*net.TCPAddr)
-	if !ok1 || !ok2 {
-		return []byte("PROXY UNKNOWN\r\n"), nil
-	}
-	if s4, d4 := st.IP.To4(), dt.IP.To4(); s4 != nil && d4 != nil {
-		return []byte(fmt.Sprintf("PROXY TCP4 %s %s %d %d\r\n", s4.String(), d4.String(), st.Port, dt.Port)), nil
-	}
-	return []byte(fmt.Sprintf("PROXY TCP6 %s %s %d %d\r\n", st.IP.To16().String(), dt.IP.To16().String(), st.Port, dt.Port)), nil
-}
-
-// EncodeProxyProtocolV2 builds a binary PROXY Protocol v2 header for TCP connections.
-func EncodeProxyProtocolV2(src, dst net.Addr) ([]byte, error) {
-	st, ok1 := src.(*net.TCPAddr)
-	dt, ok2 := dst.(*net.TCPAddr)
-	if !ok1 || !ok2 {
-		hdr := make([]byte, 16)
-		copy(hdr[:12], proxyV2Sig)
-		hdr[12] = 0x20 // version 2, LOCAL
-		hdr[13] = 0x00 // UNSPEC
-		return hdr, nil
-	}
-	if s4, d4 := st.IP.To4(), dt.IP.To4(); s4 != nil && d4 != nil {
-		hdr := make([]byte, 16+12)
-		copy(hdr[:12], proxyV2Sig)
-		hdr[12] = 0x21 // version 2, PROXY
-		hdr[13] = 0x11 // AF_INET, STREAM (TCP)
-		binary.BigEndian.PutUint16(hdr[14:16], 12)
-		copy(hdr[16:20], s4)
-		copy(hdr[20:24], d4)
-		binary.BigEndian.PutUint16(hdr[24:26], uint16(st.Port))
-		binary.BigEndian.PutUint16(hdr[26:28], uint16(dt.Port))
-		return hdr, nil
-	}
-	s16, d16 := st.IP.To16(), dt.IP.To16()
-	hdr := make([]byte, 16+36)
-	copy(hdr[:12], proxyV2Sig)
-	hdr[12] = 0x21 // version 2, PROXY
-	hdr[13] = 0x21 // AF_INET6, STREAM (TCP)
-	binary.BigEndian.PutUint16(hdr[14:16], 36)
-	copy(hdr[16:32], s16)
-	copy(hdr[32:48], d16)
-	binary.BigEndian.PutUint16(hdr[48:50], uint16(st.Port))
-	binary.BigEndian.PutUint16(hdr[50:52], uint16(dt.Port))
-	return hdr, nil
-}
+const maxTrackedClientIPs = 512
 
 type stickyEntry struct {
 	target string
@@ -75,6 +26,8 @@ type stickyEntry struct {
 type activeRelayRule struct {
 	rule        protocol.ForwardRule
 	targets     []string
+	realIPMode  string
+	realIPNote  string
 	bucket      *limiter.TokenBucket
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -84,10 +37,69 @@ type activeRelayRule struct {
 	activeConns atomic.Int64
 	bytesUp     atomic.Int64
 	bytesDown   atomic.Int64
+	deltaUp     atomic.Int64
+	deltaDown   atomic.Int64
+	clientIPsMu sync.Mutex
+	clientIPs   map[string]struct{}
 	stickyMu    sync.Mutex
 	sticky      map[string]stickyEntry
 	rr          atomic.Uint64
 	errMsg      atomic.Value
+}
+
+func (ar *activeRelayRule) recordClientIP(ip string) {
+	if ip == "" {
+		return
+	}
+	ar.clientIPsMu.Lock()
+	if len(ar.clientIPs) < maxTrackedClientIPs {
+		ar.clientIPs[ip] = struct{}{}
+	}
+	ar.clientIPsMu.Unlock()
+}
+
+func (ar *activeRelayRule) recordTraffic(up bool, n int) {
+	if n <= 0 {
+		return
+	}
+	v := int64(n)
+	if up {
+		ar.bytesUp.Add(v)
+		ar.deltaUp.Add(v)
+		return
+	}
+	ar.bytesDown.Add(v)
+	ar.deltaDown.Add(v)
+}
+
+func (ar *activeRelayRule) snapshotDeltaAndReset() (protocol.ForwardTrafficDelta, bool) {
+	up := ar.deltaUp.Swap(0)
+	down := ar.deltaDown.Swap(0)
+	active := int(ar.activeConns.Load())
+	ar.clientIPsMu.Lock()
+	var ips []string
+	if len(ar.clientIPs) > 0 {
+		ips = make([]string, 0, len(ar.clientIPs))
+		for ip := range ar.clientIPs {
+			ips = append(ips, ip)
+		}
+		sort.Strings(ips)
+		clear(ar.clientIPs)
+	}
+	ar.clientIPsMu.Unlock()
+	if up == 0 && down == 0 && active == 0 && len(ips) == 0 {
+		return protocol.ForwardTrafficDelta{}, false
+	}
+	return protocol.ForwardTrafficDelta{
+		RuleID:        ar.rule.ID,
+		ChainID:       ar.rule.ChainID,
+		HopIndex:      ar.rule.HopIndex,
+		UserPackageID: ar.rule.UserPackageID,
+		UpBytes:       up,
+		DownBytes:     down,
+		ActiveConns:   active,
+		ClientIPs:     ips,
+	}, true
 }
 
 func (ar *activeRelayRule) pickTarget(clientAddr string) string {
@@ -134,10 +146,12 @@ func (ar *activeRelayRule) stop() {
 }
 
 // RelayEngine is a pure userspace TCP + UDP forwarding engine with port ranges,
-// byte counters, rate limiting, sticky IP persistence, and PROXY Protocol v1/v2.
+// byte counters, rate limiting, max_conns caps, sticky IP persistence,
+// multi-hop PROXY Protocol v1/v2 parsing/emission, TOA capability fallback, and UOA.
 type RelayEngine struct {
-	mu    sync.Mutex
-	rules map[string]*activeRelayRule
+	mu               sync.Mutex
+	rules            map[string]*activeRelayRule
+	ProbeTransparent func() (bool, error)
 }
 
 // NewRelayEngine constructs an empty userspace relay engine.
@@ -161,6 +175,7 @@ func (e *RelayEngine) Sync(ctx context.Context, rules []protocol.ForwardRule) er
 	e.mu.Lock()
 	old := e.rules
 	e.rules = make(map[string]*activeRelayRule, len(rules))
+	probeFn := e.ProbeTransparent
 	e.mu.Unlock()
 
 	for _, ar := range old {
@@ -171,7 +186,7 @@ func (e *RelayEngine) Sync(ctx context.Context, rules []protocol.ForwardRule) er
 		if !r.Enabled {
 			continue
 		}
-		ar, err := startRelayRule(ctx, r)
+		ar, err := startRelayRule(ctx, r, probeFn)
 		if err != nil {
 			_ = e.Close()
 			return err
@@ -183,15 +198,19 @@ func (e *RelayEngine) Sync(ctx context.Context, rules []protocol.ForwardRule) er
 	return nil
 }
 
-func startRelayRule(parentCtx context.Context, r protocol.ForwardRule) (*activeRelayRule, error) {
+func startRelayRule(parentCtx context.Context, r protocol.ForwardRule, probeFn func() (bool, error)) (*activeRelayRule, error) {
 	ctx, cancel := context.WithCancel(parentCtx)
+	effMode, note := resolveRealIPMode(r.EffectiveRealIPMode(), probeFn)
 	ar := &activeRelayRule{
-		rule:    r,
-		targets: ruleTargets(r),
-		bucket:  limiter.NewTokenBucket(r.SpeedLimitBPS),
-		ctx:     ctx,
-		cancel:  cancel,
-		sticky:  make(map[string]stickyEntry),
+		rule:       r,
+		targets:    ruleTargets(r),
+		realIPMode: effMode,
+		realIPNote: note,
+		bucket:     limiter.NewTokenBucket(r.SpeedLimitBPS),
+		ctx:        ctx,
+		cancel:     cancel,
+		clientIPs:  make(map[string]struct{}),
+		sticky:     make(map[string]stickyEntry),
 	}
 	endPort := r.EffectiveListenPortEnd()
 	protos := expandProtos(normalizedProto(r.Protocol))
@@ -251,12 +270,43 @@ func (ar *activeRelayRule) serveTCP(ln net.Listener, targetPort int) {
 
 func (ar *activeRelayRule) handleTCPConn(client net.Conn, targetPort int) {
 	defer client.Close()
-	ar.activeConns.Add(1)
+	cur := ar.activeConns.Add(1)
+	if ar.rule.MaxConns > 0 && cur > int64(ar.rule.MaxConns) {
+		ar.activeConns.Add(-1)
+		return
+	}
 	defer ar.activeConns.Add(-1)
 
-	targetHost := ar.pickTarget(client.RemoteAddr().String())
+	realSrc := client.RemoteAddr()
+	realDst := client.LocalAddr()
+
+	if ar.rule.AcceptProxyProtocol {
+		wrapped, pSrc, pDst, matched, perr := readUpstreamProxyHeader(client, DefaultProxyHeaderTimeout)
+		if perr != nil {
+			ar.errMsg.Store(perr.Error())
+			return
+		}
+		client = wrapped
+		if matched && pSrc != nil {
+			realSrc = pSrc
+			if pDst != nil {
+				realDst = pDst
+			}
+		}
+	}
+
+	ar.recordClientIP(extractIPString(realSrc.String()))
+	targetHost := ar.pickTarget(realSrc.String())
 	upstreamAddr := net.JoinHostPort(targetHost, strconv.Itoa(targetPort))
+
 	dialer := net.Dialer{Timeout: 10 * time.Second}
+	if ar.realIPMode == "toa" {
+		isV6 := false
+		if ip := net.ParseIP(targetHost); ip != nil && ip.To4() == nil {
+			isV6 = true
+		}
+		dialer.Control = ControlTransparent(isV6)
+	}
 	upstream, err := dialer.DialContext(ar.ctx, "tcp", upstreamAddr)
 	if err != nil {
 		ar.errMsg.Store(err.Error())
@@ -264,16 +314,14 @@ func (ar *activeRelayRule) handleTCPConn(client net.Conn, targetPort int) {
 	}
 	defer upstream.Close()
 
-	// Optional PROXY Protocol v1/v2 header injection.
-	switch strings.ToLower(strings.TrimSpace(string(ar.rule.ProxyProtocol))) {
-	case "v1":
-		hdr, herr := EncodeProxyProtocolV1(client.RemoteAddr(), client.LocalAddr())
-		if herr == nil {
+	// Emit downstream PROXY Protocol header using the real (possibly unwrapped) client IP:Port.
+	switch ar.realIPMode {
+	case "proxy_v1":
+		if hdr, herr := EncodeProxyProtocolV1(realSrc, realDst); herr == nil {
 			_, _ = upstream.Write(hdr)
 		}
-	case "v2":
-		hdr, herr := EncodeProxyProtocolV2(client.RemoteAddr(), client.LocalAddr())
-		if herr == nil {
+	case "proxy_v2":
+		if hdr, herr := EncodeProxyProtocolV2(realSrc, realDst); herr == nil {
 			_, _ = upstream.Write(hdr)
 		}
 	}
@@ -286,7 +334,7 @@ func (ar *activeRelayRule) handleTCPConn(client net.Conn, targetPort int) {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	copySide := func(dst, src net.Conn, counter *atomic.Int64) {
+	copySide := func(dst, src net.Conn, up bool) {
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		for {
@@ -297,7 +345,7 @@ func (ar *activeRelayRule) handleTCPConn(client net.Conn, targetPort int) {
 				}
 				wn, werr := dst.Write(buf[:n])
 				if wn > 0 {
-					counter.Add(int64(wn))
+					ar.recordTraffic(up, wn)
 				}
 				if werr != nil {
 					break
@@ -311,8 +359,8 @@ func (ar *activeRelayRule) handleTCPConn(client net.Conn, targetPort int) {
 			_ = cw.CloseWrite()
 		}
 	}
-	go copySide(upstream, client, &ar.bytesUp)
-	go copySide(client, upstream, &ar.bytesDown)
+	go copySide(upstream, client, true)
+	go copySide(client, upstream, false)
 	wg.Wait()
 }
 
@@ -324,6 +372,7 @@ type udpSession struct {
 func (ar *activeRelayRule) serveUDP(pc *net.UDPConn, targetPort int) {
 	defer ar.wg.Done()
 	var sessMu sync.Mutex
+	var sessWG sync.WaitGroup
 	sessions := make(map[string]*udpSession)
 	defer func() {
 		sessMu.Lock()
@@ -331,12 +380,13 @@ func (ar *activeRelayRule) serveUDP(pc *net.UDPConn, targetPort int) {
 			_ = s.upstream.Close()
 		}
 		sessMu.Unlock()
+		sessWG.Wait()
 	}()
 
-	// Background idle session reaper.
 	reapDone := make(chan struct{})
-	defer close(reapDone)
+	sessWG.Add(1)
 	go func() {
+		defer sessWG.Done()
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -358,6 +408,7 @@ func (ar *activeRelayRule) serveUDP(pc *net.UDPConn, targetPort int) {
 			}
 		}
 	}()
+	defer close(reapDone)
 
 	buf := make([]byte, 64*1024)
 	for {
@@ -371,28 +422,68 @@ func (ar *activeRelayRule) serveUDP(pc *net.UDPConn, targetPort int) {
 		if err := ar.bucket.WaitN(ar.ctx, n); err != nil {
 			return
 		}
-		key := clientAddr.String()
+
+		outPayload := buf[:n]
+		realClientAP := clientAddr.AddrPort()
+		sessionKey := clientAddr.String()
+
+		if ar.rule.UOAEnabled {
+			parsedAP, unwrapped, hasUOA, uerr := UnwrapUOA(buf[:n])
+			if uerr != nil {
+				ar.errMsg.Store(uerr.Error())
+				continue
+			}
+			if hasUOA {
+				realClientAP = parsedAP
+				sessionKey = clientAddr.String() + "|" + parsedAP.String()
+				if ar.realIPMode == "" {
+					// Landing hop: strip UOA header to restore raw payload.
+					outPayload = unwrapped
+				}
+				// Intermediate hop (realIPMode != ""): keep UOA header intact.
+			} else {
+				// Entry hop: encapsulate original client IP:Port.
+				wrapped, werr := WrapUOA(realClientAP, buf[:n])
+				if werr != nil {
+					ar.errMsg.Store(werr.Error())
+					continue
+				}
+				outPayload = wrapped
+			}
+		}
+
+		ar.recordClientIP(realClientAP.Addr().Unmap().String())
+
 		sessMu.Lock()
-		s, ok := sessions[key]
+		s, ok := sessions[sessionKey]
 		if !ok {
-			targetHost := ar.pickTarget(key)
+			cur := ar.activeConns.Add(1)
+			if ar.rule.MaxConns > 0 && cur > int64(ar.rule.MaxConns) {
+				ar.activeConns.Add(-1)
+				sessMu.Unlock()
+				continue
+			}
+			targetHost := ar.pickTarget(realClientAP.String())
 			uaddr, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(targetHost, strconv.Itoa(targetPort)))
 			if rerr != nil {
+				ar.activeConns.Add(-1)
 				sessMu.Unlock()
 				ar.errMsg.Store(rerr.Error())
 				continue
 			}
 			up, derr := net.DialUDP("udp", nil, uaddr)
 			if derr != nil {
+				ar.activeConns.Add(-1)
 				sessMu.Unlock()
 				ar.errMsg.Store(derr.Error())
 				continue
 			}
 			s = &udpSession{upstream: up}
 			s.lastSeen.Store(time.Now().UnixNano())
-			sessions[key] = s
-			ar.activeConns.Add(1)
+			sessions[sessionKey] = s
+			sessWG.Add(1)
 			go func(cAddr *net.UDPAddr, sess *udpSession, sessKey string) {
+				defer sessWG.Done()
 				defer func() {
 					ar.activeConns.Add(-1)
 					sessMu.Lock()
@@ -416,19 +507,38 @@ func (ar *activeRelayRule) serveUDP(pc *net.UDPConn, targetPort int) {
 					}
 					sess.lastSeen.Store(time.Now().UnixNano())
 					if wn, werr := pc.WriteToUDP(rbuf[:rn], cAddr); werr == nil {
-						ar.bytesDown.Add(int64(wn))
+						ar.recordTraffic(false, wn)
 					} else {
 						return
 					}
 				}
-			}(clientAddr, s, key)
+			}(clientAddr, s, sessionKey)
 		}
 		sessMu.Unlock()
 		s.lastSeen.Store(time.Now().UnixNano())
-		if wn, werr := s.upstream.Write(buf[:n]); werr == nil {
-			ar.bytesUp.Add(int64(wn))
+		if wn, werr := s.upstream.Write(outPayload); werr == nil {
+			ar.recordTraffic(true, wn)
 		}
 	}
+}
+
+// DeltaAndReset returns incremental per-rule byte counters and distinct client IPs
+// observed since the last call, preventing double-counting across stats windows.
+func (e *RelayEngine) DeltaAndReset() []protocol.ForwardTrafficDelta {
+	e.mu.Lock()
+	rules := make([]*activeRelayRule, 0, len(e.rules))
+	for _, ar := range e.rules {
+		rules = append(rules, ar)
+	}
+	e.mu.Unlock()
+
+	var out []protocol.ForwardTrafficDelta
+	for _, ar := range rules {
+		if d, ok := ar.snapshotDeltaAndReset(); ok {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 func (e *RelayEngine) Status() []protocol.ForwardRuleStatus {
@@ -443,6 +553,8 @@ func (e *RelayEngine) Status() []protocol.ForwardRuleStatus {
 			ActiveConns: ar.activeConns.Load(),
 			BytesUp:     ar.bytesUp.Load(),
 			BytesDown:   ar.bytesDown.Load(),
+			RealIPMode:  ar.realIPMode,
+			Note:        ar.realIPNote,
 			Error:       errStr,
 		})
 	}
@@ -458,4 +570,17 @@ func (e *RelayEngine) Close() error {
 		ar.stop()
 	}
 	return nil
+}
+
+func extractIPString(addr string) string {
+	if ap, err := netip.ParseAddrPort(addr); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		if ip := net.ParseIP(h); ip != nil {
+			return ip.String()
+		}
+		return h
+	}
+	return addr
 }

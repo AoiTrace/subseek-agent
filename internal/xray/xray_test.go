@@ -662,3 +662,14 @@ func TestExternalManagerGRPC(t *testing.T) {
 		t.Fatalf("expected 0 users after RemoveUser, got %+v", list2)
 	}
 }
+
+func TestEmbeddedCoreVersionSanitized(t *testing.T) {
+	got := EmbeddedCoreVersion()
+	want := "embedded-xray/" + core.Version()
+	if got != want {
+		t.Fatalf("EmbeddedCoreVersion() = %q, want %q", got, want)
+	}
+	if strings.Contains(strings.ToLower(got), "mmwx") {
+		t.Fatalf("EmbeddedCoreVersion() must not leak mmwx: %q", got)
+	}
+}

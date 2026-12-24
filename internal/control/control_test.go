@@ -147,7 +147,7 @@ func TestWSModeEndToEnd(t *testing.T) {
 		Role:              protocol.RoleFull,
 		Mode:              "ws",
 		MasterURL:         srv.URL,
-		XrayVersion:       "embedded-mmwx",
+		XrayVersion:       "embedded-xray/25.1.1",
 		HeartbeatInterval: 60 * time.Millisecond,
 		StatsInterval:     60 * time.Millisecond,
 		OnRegisterAck: func(info RegisterAckInfo) {
@@ -178,7 +178,7 @@ func TestWSModeEndToEnd(t *testing.T) {
 	select {
 	case reg := <-gotReg:
 		rp, err := protocol.DecodePayload[protocol.AgentRegisterPayload](reg)
-		if err != nil || rp.AgentVersion != "0.2.0" || rp.XrayVersion != "embedded-mmwx" {
+		if err != nil || rp.AgentVersion != "0.2.0" || rp.XrayVersion != "embedded-xray/25.1.1" {
 			t.Fatalf("unexpected register payload: %+v err=%v", rp, err)
 		}
 	case <-time.After(3 * time.Second):

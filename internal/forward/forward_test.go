@@ -190,8 +190,22 @@ func TestRelayTCPUDPAndProxyProtocolV1V2(t *testing.T) {
 		t.Fatalf("udp echo got %q err=%v", string(ubuf[:un]), err)
 	}
 
-	// Verify counters populated.
-	statuses := eng.Status()
+	// Verify counters populated (UDP WriteToUDP returns after kernel queue, so poll briefly).
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var statuses []protocol.ForwardRuleStatus
+	for {
+		statuses = eng.Status()
+		allReady := len(statuses) == 3
+		for _, st := range statuses {
+			if st.BytesUp == 0 || st.BytesDown == 0 {
+				allReady = false
+			}
+		}
+		if allReady || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if len(statuses) != 3 {
 		t.Fatalf("expected 3 rule statuses, got %d", len(statuses))
 	}

@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/AoiTrace/subseek-agent/internal/protocol"
 )
@@ -91,17 +90,7 @@ func (c *Collector) Collect() protocol.SystemMetrics {
 		c.mu.Unlock()
 	}
 
-	var st syscall.Statfs_t
-	if err := syscall.Statfs("/", &st); err == nil && st.Bsize > 0 {
-		m.DiskTotalB = st.Blocks * uint64(st.Bsize)
-		free := st.Bavail * uint64(st.Bsize)
-		if m.DiskTotalB >= free {
-			m.DiskUsedB = m.DiskTotalB - free
-		}
-		if m.DiskTotalB > 0 {
-			m.DiskPercent = float64(m.DiskUsedB) * 100.0 / float64(m.DiskTotalB)
-		}
-	}
+	m.DiskTotalB, m.DiskUsedB, m.DiskPercent = rootDiskUsage()
 
 	return m
 }

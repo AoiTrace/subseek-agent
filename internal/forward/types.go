@@ -82,6 +82,18 @@ func ValidateRule(r protocol.ForwardRule) error {
 	if pp != "" && pp != "v1" && pp != "v2" {
 		return fmt.Errorf("rule %s: invalid proxy_protocol %q", r.ID, r.ProxyProtocol)
 	}
+	if r.MaxConns < 0 {
+		return fmt.Errorf("rule %s: negative max_conns", r.ID)
+	}
+	rim := strings.ToLower(strings.TrimSpace(r.RealIPMode))
+	switch rim {
+	case "", "none", "proxy_v1", "proxy_v2", "toa":
+	default:
+		return fmt.Errorf("rule %s: invalid real_ip_mode %q", r.ID, r.RealIPMode)
+	}
+	if r.TunnelID != "" && !ruleIDRe.MatchString(r.TunnelID) {
+		return fmt.Errorf("rule %s: invalid tunnel_id %q", r.ID, r.TunnelID)
+	}
 	return nil
 }
 
@@ -99,6 +111,17 @@ func ruleTargets(r protocol.ForwardRule) []string {
 		return []string{s}
 	}
 	return nil
+}
+
+func ruleRequiresRelay(r protocol.ForwardRule) bool {
+	return r.EffectiveRealIPMode() != "" ||
+		r.AcceptProxyProtocol ||
+		r.UOAEnabled ||
+		r.MaxConns > 0 ||
+		r.SpeedLimitBPS > 0 ||
+		r.TunnelID != "" ||
+		r.StickyIP ||
+		len(ruleTargets(r)) > 1
 }
 
 func normalizedProto(p string) string {

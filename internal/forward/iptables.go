@@ -47,8 +47,8 @@ func BuildIPTablesCommands(rules []protocol.ForwardRule) ([][]string, error) {
 		if err := ValidateRule(r); err != nil {
 			return nil, err
 		}
-		if r.ProxyProtocol != "" || r.SpeedLimitBPS > 0 {
-			return nil, fmt.Errorf("rule %s: proxy_protocol/speed_limit requires relay engine", r.ID)
+		if ruleRequiresRelay(r) {
+			return nil, fmt.Errorf("rule %s: requires userspace relay engine", r.ID)
 		}
 		targets := ruleTargets(r)
 		ip := net.ParseIP(targets[0])

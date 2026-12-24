@@ -84,3 +84,56 @@ func TestRuntimeRoleGuardRateLimitAndStatsContract(t *testing.T) {
 		t.Fatalf("unexpected stats report: %+v", sr)
 	}
 }
+
+func TestPhase2CommandsAndLiteLandingCapabilities(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ServerID = 99
+	cfg.Role = protocol.RoleLiteLanding
+	rt := newAgentRuntime(cfg)
+	defer rt.close()
+
+	caps := rt.capabilities()
+	capSet := make(map[string]bool, len(caps))
+	for _, c := range caps {
+		capSet[c] = true
+	}
+	for _, want := range []string{"tunnel", "forward.uoa", "forward.proxy_protocol", "forward.toa", "linktest.hop_probe", "linktest.iperf3", "probe.netcheck"} {
+		if !capSet[want] {
+			t.Fatalf("missing capability %q in %v", want, caps)
+		}
+	}
+
+	tunEnv, _ := protocol.NewEnvelope("t1", protocol.TypeTunnelSync, 99, 1, "", protocol.TunnelSyncPayload{Version: 1})
+	trep, err := rt.handleCommand(context.Background(), tunEnv)
+	if err != nil || trep == nil || trep.Type != protocol.TypeTunnelSyncResult {
+		t.Fatalf("tunnel.sync failed: err=%v rep=%+v", err, trep)
+	}
+	tres, _ := protocol.DecodePayload[protocol.TunnelSyncResultPayload](*trep)
+	if !tres.OK {
+		t.Fatalf("expected empty tunnel.sync OK, got %+v", tres)
+	}
+
+	hpEnv, _ := protocol.NewEnvelope("h1", protocol.TypeForwardHopProbe, 99, 2, "", protocol.ForwardHopProbePayload{TaskID: "hp-1"})
+	hrep, err := rt.handleCommand(context.Background(), hpEnv)
+	if err != nil || hrep == nil || hrep.Type != protocol.TypeForwardHopProbeRes {
+		t.Fatalf("forward.hop_probe failed: err=%v rep=%+v", err, hrep)
+	}
+
+	ipfEnv, _ := protocol.NewEnvelope("i1", protocol.TypeForwardIperf3, 99, 3, "", protocol.ForwardIperf3Payload{
+		TaskID: "ipf-1", Action: "start_server", ListenPort: 0, TTLSec: 10, Token: "tok",
+	})
+	irep, err := rt.handleCommand(context.Background(), ipfEnv)
+	if err != nil || irep == nil || irep.Type != protocol.TypeForwardIperf3Result {
+		t.Fatalf("forward.iperf3 failed: err=%v rep=%+v", err, irep)
+	}
+	ires, _ := protocol.DecodePayload[protocol.ForwardIperf3ResultPayload](*irep)
+	if !ires.OK || ires.ListenPort == 0 {
+		t.Fatalf("expected iperf3 server started, got %+v", ires)
+	}
+
+	ncEnv, _ := protocol.NewEnvelope("n1", protocol.TypeProbeNetcheck, 99, 4, "", protocol.ProbeNetcheckPayload{TaskID: "nc-1"})
+	nrep, err := rt.handleCommand(context.Background(), ncEnv)
+	if err != nil || nrep == nil || nrep.Type != protocol.TypeProbeNetcheckResult {
+		t.Fatalf("probe.netcheck failed: err=%v rep=%+v", err, nrep)
+	}
+}

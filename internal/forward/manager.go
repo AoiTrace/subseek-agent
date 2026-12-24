@@ -131,6 +131,17 @@ func (m *Manager) Status() protocol.ForwardStatusPayload {
 	}
 }
 
+// DeltaAndReset returns incremental per-rule traffic deltas and client IPs from the active relay engine.
+func (m *Manager) DeltaAndReset() []protocol.ForwardTrafficDelta {
+	m.mu.Lock()
+	eng := m.active
+	m.mu.Unlock()
+	if eng == m.Relay && m.Relay != nil {
+		return m.Relay.DeltaAndReset()
+	}
+	return nil
+}
+
 // Close tears down the active engine.
 func (m *Manager) Close() error {
 	m.mu.Lock()

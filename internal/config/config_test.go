@@ -59,4 +59,9 @@ func TestConfigLoadSaveAndValidate(t *testing.T) {
 	if err := CheckRoleGuard("full", "xray.mode.switch"); err != nil {
 		t.Fatalf("expected full role to allow xray.mode.switch: %v", err)
 	}
+	for _, allowed := range []string{"tunnel.sync", "forward.sync", "forward.hop_probe", "forward.iperf3", "probe.netcheck"} {
+		if err := CheckRoleGuard("lite_landing", allowed); err != nil {
+			t.Fatalf("expected lite_landing to allow %s: %v", allowed, err)
+		}
+	}
 }

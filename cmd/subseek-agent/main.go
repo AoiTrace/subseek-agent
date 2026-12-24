@@ -15,10 +15,13 @@ import (
 	"github.com/AoiTrace/subseek-agent/internal/control"
 	"github.com/AoiTrace/subseek-agent/internal/forward"
 	"github.com/AoiTrace/subseek-agent/internal/limiter"
+	"github.com/AoiTrace/subseek-agent/internal/linktest"
+	"github.com/AoiTrace/subseek-agent/internal/netcheck"
 	"github.com/AoiTrace/subseek-agent/internal/nginx"
 	"github.com/AoiTrace/subseek-agent/internal/ops"
 	"github.com/AoiTrace/subseek-agent/internal/probe"
 	"github.com/AoiTrace/subseek-agent/internal/protocol"
+	"github.com/AoiTrace/subseek-agent/internal/tunnel"
 	"github.com/AoiTrace/subseek-agent/internal/xray"
 )
 
@@ -29,15 +32,18 @@ type agentRuntime struct {
 	mu          sync.Mutex
 	windowStart time.Time
 
-	cfg       *config.Config
-	registry  *limiter.Registry
-	xrayCtrl  *xray.Controller
-	nginxDep  *nginx.Deployer
-	fwdMgr    *forward.Manager
-	prober    *probe.Prober
-	collector *probe.Collector
-	opsExec   *ops.Executor
-	client    *control.Client
+	cfg        *config.Config
+	registry   *limiter.Registry
+	xrayCtrl   *xray.Controller
+	nginxDep   *nginx.Deployer
+	fwdMgr     *forward.Manager
+	tunnelMgr  *tunnel.Manager
+	linkSvc    *linktest.Service
+	netChecker *netcheck.Checker
+	prober     *probe.Prober
+	collector  *probe.Collector
+	opsExec    *ops.Executor
+	client     *control.Client
 }
 
 func newAgentRuntime(cfg *config.Config) *agentRuntime {
@@ -46,6 +52,9 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 	xrayCtrl := xray.NewController(cfg.XrayMode, reg, ext, cfg.GeoDataDir, cfg.GeoIPURL, cfg.GeoSiteURL)
 	nginxDep := nginx.NewDeployer(cfg.NginxConfDir, cfg.NginxCertDir, cfg.NginxBin)
 	fwdMgr := forward.NewManager(cfg.ForwardEngine)
+	tunnelMgr := tunnel.NewManager()
+	linkSvc := linktest.NewService()
+	netChecker := netcheck.NewChecker()
 	prober := probe.NewProber()
 	collector := probe.NewCollector()
 	opsExec := &ops.Executor{
@@ -66,6 +75,9 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 		xrayCtrl:    xrayCtrl,
 		nginxDep:    nginxDep,
 		fwdMgr:      fwdMgr,
+		tunnelMgr:   tunnelMgr,
+		linkSvc:     linkSvc,
+		netChecker:  netChecker,
 		prober:      prober,
 		collector:   collector,
 		opsExec:     opsExec,
@@ -158,6 +170,34 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		}
 		return reply(protocol.TypeForwardSyncResult, a.fwdMgr.Sync(ctx, req))
 
+	case protocol.TypeTunnelSync:
+		req, err := protocol.DecodePayload[protocol.TunnelSyncPayload](env)
+		if err != nil {
+			return reply(protocol.TypeTunnelSyncResult, protocol.TunnelSyncResultPayload{OK: false, ActiveServers: []string{}, ConnectedClients: []string{}, Error: err.Error()})
+		}
+		return reply(protocol.TypeTunnelSyncResult, a.tunnelMgr.Sync(ctx, req))
+
+	case protocol.TypeForwardHopProbe:
+		req, err := protocol.DecodePayload[protocol.ForwardHopProbePayload](env)
+		if err != nil {
+			return reply(protocol.TypeForwardHopProbeRes, protocol.ForwardHopProbeResultPayload{})
+		}
+		return reply(protocol.TypeForwardHopProbeRes, linktest.ProbeHops(ctx, req))
+
+	case protocol.TypeForwardIperf3:
+		req, err := protocol.DecodePayload[protocol.ForwardIperf3Payload](env)
+		if err != nil {
+			return reply(protocol.TypeForwardIperf3Result, protocol.ForwardIperf3ResultPayload{OK: false, Error: err.Error()})
+		}
+		return reply(protocol.TypeForwardIperf3Result, a.linkSvc.Handle(ctx, req))
+
+	case protocol.TypeProbeNetcheck:
+		req, err := protocol.DecodePayload[protocol.ProbeNetcheckPayload](env)
+		if err != nil {
+			return reply(protocol.TypeProbeNetcheckResult, protocol.ProbeNetcheckResultPayload{Error: err.Error()})
+		}
+		return reply(protocol.TypeProbeNetcheckResult, a.netChecker.Run(ctx, req))
+
 	case protocol.TypeOpsExec:
 		req, err := protocol.DecodePayload[protocol.OpsExecPayload](env)
 		if err != nil {
@@ -180,7 +220,19 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 }
 
 func (a *agentRuntime) capabilities() []string {
-	caps := []string{"stats", "forward", "probe", "ops.whitelist"}
+	caps := []string{
+		"stats",
+		"forward",
+		"forward.uoa",
+		"forward.proxy_protocol",
+		"forward.toa",
+		"tunnel",
+		"linktest.hop_probe",
+		"linktest.iperf3",
+		"probe",
+		"probe.netcheck",
+		"ops.whitelist",
+	}
 	if protocol.AllowsXray(a.cfg.Role) {
 		caps = append(caps, "xray.embedded", "xray.external", "xray.switch", "ratelimit.vision", "nginx.deploy")
 	}
@@ -253,6 +305,7 @@ func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
 		WindowEnd:     now.Unix(),
 		UserDeltas:    userDeltas,
 		InboundDeltas: inboundDeltas,
+		ForwardDeltas: a.fwdMgr.DeltaAndReset(),
 		NICDelta: protocol.NICDelta{
 			Rx: metrics.NICDeltaRx,
 			Tx: metrics.NICDeltaTx,
@@ -261,6 +314,8 @@ func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
 }
 
 func (a *agentRuntime) close() {
+	_ = a.linkSvc.Close()
+	_ = a.tunnelMgr.Close()
 	_ = a.fwdMgr.Close()
 	_ = a.xrayCtrl.Close()
 }
@@ -347,7 +402,7 @@ func run(args []string) error {
 		AgentDomain:           cfg.AgentDomain,
 		BackupMasterURLs:      cfg.BackupMasterURLs,
 		XrayMode:              cfg.XrayMode,
-		XrayVersion:           "embedded-mmwx",
+		XrayVersion:           xray.EmbeddedCoreVersion(),
 		HeartbeatInterval:     time.Duration(cfg.HeartbeatIntervalSec) * time.Second,
 		StatsInterval:         time.Duration(cfg.StatsIntervalSec) * time.Second,
 		PullInterval:          time.Duration(cfg.PullIntervalSec) * time.Second,

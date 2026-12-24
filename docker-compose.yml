@@ -1,0 +1,27 @@
+services:
+  subseek-agent:
+    image: ghcr.io/aoitrace/subseek-agent:latest
+    container_name: subseek-agent
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      # Override or provide via /etc/subseek-agent/agent.yaml
+      SUBSEEK_AGENT_ROLE: "${SUBSEEK_AGENT_ROLE:-full}"
+      SUBSEEK_AGENT_MODE: "${SUBSEEK_AGENT_MODE:-ws}"
+      SUBSEEK_AGENT_MASTER_URL: "${SUBSEEK_AGENT_MASTER_URL:-https://panel.example.com}"
+      SUBSEEK_AGENT_TOKEN: "${SUBSEEK_AGENT_TOKEN:-}"
+      SUBSEEK_AGENT_SECRET: "${SUBSEEK_AGENT_SECRET:-}"
+    volumes:
+      - ./config:/etc/subseek-agent
+      - ./data:/var/lib/subseek-agent
+    command: ["-config", "/etc/subseek-agent/agent.yaml"]
+    # For 128MB lite_landing nodes, set SUBSEEK_AGENT_ROLE=lite_landing and uncomment:
+    # mem_limit: 96m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

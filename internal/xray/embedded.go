@@ -62,7 +62,16 @@ func installVisionHookOnce(reg *limiter.Registry) {
 	})
 }
 
-// EmbeddedManager owns an in-process Xray-core-mmwx instance with RateLimitDispatcher
+// EmbeddedCoreVersion returns the real version reported by the embedded Xray core.
+func EmbeddedCoreVersion() string {
+	v := strings.TrimSpace(core.Version())
+	if v == "" {
+		return "embedded-xray/unknown"
+	}
+	return "embedded-xray/" + v
+}
+
+// EmbeddedManager owns an in-process Xray core instance with RateLimitDispatcher
 // and VisionLimiterHook integration.
 type EmbeddedManager struct {
 	mu         sync.Mutex
@@ -107,7 +116,7 @@ func (m *EmbeddedManager) RawConfig() []byte {
 }
 
 // StartJSON parses rawJSON via infra/conf/serial, injects RateLimitDispatcher,
-// registers VisionLimiterHook once, and starts the embedded Xray-core-mmwx instance.
+// registers VisionLimiterHook once, and starts the embedded Xray core instance.
 func (m *EmbeddedManager) StartJSON(rawJSON []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

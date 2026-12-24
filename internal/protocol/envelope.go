@@ -47,6 +47,10 @@ const (
 	TypeNginxDeployResult    = "nginx.deploy_result"
 	TypeForwardSyncResult    = "forward.sync_result"
 	TypeForwardStatus        = "forward.status"
+	TypeTunnelSyncResult     = "tunnel.sync_result"
+	TypeForwardHopProbeRes   = "forward.hop_probe_result"
+	TypeForwardIperf3Result  = "forward.iperf3_result"
+	TypeProbeNetcheckResult  = "probe.netcheck_result"
 
 	TypeAgentRegisterAck = "agent.register_ack"
 	TypeXrayModeSwitch   = "xray.mode.switch"
@@ -57,6 +61,10 @@ const (
 	TypeRealityProbe     = "reality.probe"
 	TypeNginxDeploy      = "nginx.deploy"
 	TypeForwardSync      = "forward.sync"
+	TypeTunnelSync       = "tunnel.sync"
+	TypeForwardHopProbe  = "forward.hop_probe"
+	TypeForwardIperf3    = "forward.iperf3"
+	TypeProbeNetcheck    = "probe.netcheck"
 )
 
 // FlexInt64 decodes either a JSON integer (e.g. 42) or numeric string (e.g. "42").
@@ -271,12 +279,25 @@ type InboundTrafficDelta struct {
 	DownBytes int64  `json:"down_bytes"`
 }
 
+// ForwardTrafficDelta holds per-rule incremental forwarding metrics for 8-dim accounting.
+type ForwardTrafficDelta struct {
+	RuleID        string   `json:"rule_id"`
+	ChainID       string   `json:"chain_id,omitempty"`
+	HopIndex      int      `json:"hop_index,omitempty"`
+	UserPackageID int64    `json:"user_package_id,omitempty"`
+	UpBytes       int64    `json:"up_bytes"`
+	DownBytes     int64    `json:"down_bytes"`
+	ActiveConns   int      `json:"active_conns"`
+	ClientIPs     []string `json:"client_ips,omitempty"`
+}
+
 // StatsReportPayload matches Master StatsReportPayload schema.
 type StatsReportPayload struct {
 	WindowStart   int64                 `json:"window_start"`
 	WindowEnd     int64                 `json:"window_end"`
 	UserDeltas    []UserTrafficDelta    `json:"user_deltas"`
 	InboundDeltas []InboundTrafficDelta `json:"inbound_deltas,omitempty"`
+	ForwardDeltas []ForwardTrafficDelta `json:"forward_deltas,omitempty"`
 	NICDelta      NICDelta              `json:"nic_delta"`
 }
 
@@ -550,21 +571,52 @@ type NginxDeployResultPayload struct {
 
 // ForwardRule specifies a single port-forwarding rule or port range mapping.
 type ForwardRule struct {
-	ID            string            `json:"id"`
-	Protocol      string            `json:"protocol"` // "tcp" | "udp" | "both"
-	ListenAddr    string            `json:"listen_addr,omitempty"`
-	ListenPort    int               `json:"listen_port"`
-	PortEnd       int               `json:"port_end,omitempty"`
-	ListenPortEnd int               `json:"listen_port_end,omitempty"`
-	TargetHost    string            `json:"target_host,omitempty"`
-	Targets       []string          `json:"targets,omitempty"`
-	TargetPort    int               `json:"target_port"`
-	TargetPortEnd int               `json:"target_port_end,omitempty"`
-	SpeedLimitBPS int64             `json:"speed_limit_bps,omitempty"`
-	ProxyProtocol ProxyProtocolMode `json:"proxy_protocol,omitempty"`
-	StickyIP      bool              `json:"sticky_ip,omitempty"`
-	StickyTTLSec  int               `json:"sticky_ttl_sec,omitempty"`
-	Enabled       bool              `json:"enabled"`
+	ID                  string            `json:"id"`
+	ChainID             string            `json:"chain_id,omitempty"`
+	HopIndex            int               `json:"hop_index,omitempty"`
+	UserPackageID       int64             `json:"user_package_id,omitempty"`
+	Protocol            string            `json:"protocol"` // "tcp" | "udp" | "both"
+	ListenAddr          string            `json:"listen_addr,omitempty"`
+	ListenPort          int               `json:"listen_port"`
+	PortEnd             int               `json:"port_end,omitempty"`
+	ListenPortEnd       int               `json:"listen_port_end,omitempty"`
+	TargetHost          string            `json:"target_host,omitempty"`
+	Targets             []string          `json:"targets,omitempty"`
+	TargetPort          int               `json:"target_port"`
+	TargetPortEnd       int               `json:"target_port_end,omitempty"`
+	SpeedLimitBPS       int64             `json:"speed_limit_bps,omitempty"`
+	MaxConns            int               `json:"max_conns,omitempty"`
+	ProxyProtocol       ProxyProtocolMode `json:"proxy_protocol,omitempty"`
+	AcceptProxyProtocol bool              `json:"accept_proxy_protocol,omitempty"`
+	RealIPMode          string            `json:"real_ip_mode,omitempty"` // "" | "none" | "proxy_v1" | "proxy_v2" | "toa"
+	UOAEnabled          bool              `json:"uoa_enabled,omitempty"`
+	StickyIP            bool              `json:"sticky_ip,omitempty"`
+	StickyTTLSec        int               `json:"sticky_ttl_sec,omitempty"`
+	TunnelID            string            `json:"tunnel_id,omitempty"`
+	Enabled             bool              `json:"enabled"`
+}
+
+// EffectiveRealIPMode returns the normalized real client IP propagation mode
+// ("", "proxy_v1", "proxy_v2", or "toa"), falling back to legacy ProxyProtocol
+// when RealIPMode is unset.
+func (r ForwardRule) EffectiveRealIPMode() string {
+	switch strings.ToLower(strings.TrimSpace(r.RealIPMode)) {
+	case "none":
+		return ""
+	case "proxy_v1", "proxy_v2", "toa":
+		return strings.ToLower(strings.TrimSpace(r.RealIPMode))
+	case "":
+		switch strings.ToLower(strings.TrimSpace(string(r.ProxyProtocol))) {
+		case "v1":
+			return "proxy_v1"
+		case "v2":
+			return "proxy_v2"
+		default:
+			return ""
+		}
+	default:
+		return strings.ToLower(strings.TrimSpace(r.RealIPMode))
+	}
 }
 
 func (r ForwardRule) EffectiveListenPortEnd() int {
@@ -599,6 +651,8 @@ type ForwardRuleStatus struct {
 	ActiveConns int64  `json:"active_conns"`
 	BytesUp     int64  `json:"bytes_up"`
 	BytesDown   int64  `json:"bytes_down"`
+	RealIPMode  string `json:"real_ip_mode,omitempty"`
+	Note        string `json:"note,omitempty"`
 	Error       string `json:"error,omitempty"`
 }
 
@@ -610,5 +664,202 @@ type ForwardStatusPayload struct {
 	Engine       string              `json:"engine,omitempty"`
 	RuleBytes    map[string]int64    `json:"rule_bytes,omitempty"`
 	Rules        []ForwardRuleStatus `json:"rules,omitempty"`
+	Error        string              `json:"error,omitempty"`
+}
+
+// TunnelBindForward exposes a port on a TunnelServer routed over a reverse tunnel.
+type TunnelBindForward struct {
+	ID           string `json:"id"`
+	Protocol     string `json:"protocol"` // "tcp" | "udp" | "both"
+	ListenAddr   string `json:"listen_addr,omitempty"`
+	ListenPort   int    `json:"listen_port"`
+	RemoteTarget string `json:"remote_target"`
+	UOAEnabled   bool   `json:"uoa_enabled,omitempty"`
+}
+
+// TunnelServerSpec configures an entry/relay reverse tunnel listener.
+type TunnelServerSpec struct {
+	TunnelID     string              `json:"tunnel_id"`
+	ListenAddr   string              `json:"listen_addr"`
+	TokenHash    string              `json:"token_hash"`
+	BindForwards []TunnelBindForward `json:"bind_forwards,omitempty"`
+	Enabled      bool                `json:"enabled"`
+}
+
+// TunnelClientSpec configures a lite_landing outbound reverse tunnel dialer.
+type TunnelClientSpec struct {
+	TunnelID         string   `json:"tunnel_id"`
+	EntryAddr        string   `json:"entry_addr"`
+	Token            string   `json:"token"`
+	EnableSOCKS5Exit bool     `json:"enable_socks5_exit,omitempty"`
+	LocalSOCKS5Addr  string   `json:"local_socks5_addr,omitempty"`
+	AllowedTargets   []string `json:"allowed_targets,omitempty"`
+	Enabled          bool     `json:"enabled"`
+}
+
+// TunnelSyncPayload synchronizes active reverse tunnel servers and clients.
+type TunnelSyncPayload struct {
+	Version int64              `json:"version,omitempty"`
+	Servers []TunnelServerSpec `json:"servers,omitempty"`
+	Clients []TunnelClientSpec `json:"clients,omitempty"`
+}
+
+// TunnelSyncResultPayload reports active reverse tunnel listeners and clients.
+type TunnelSyncResultPayload struct {
+	OK               bool     `json:"ok"`
+	Version          int64    `json:"version,omitempty"`
+	ActiveServers    []string `json:"active_servers"`
+	ConnectedClients []string `json:"connected_clients"`
+	Error            string   `json:"error,omitempty"`
+}
+
+// HopProbeTarget identifies a hop endpoint to probe for TCP handshake latency.
+type HopProbeTarget struct {
+	HopID    string `json:"hop_id"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol,omitempty"`
+}
+
+// ForwardHopProbePayload triggers concurrent per-hop latency probing.
+type ForwardHopProbePayload struct {
+	TaskID    string           `json:"task_id"`
+	Targets   []HopProbeTarget `json:"targets"`
+	Samples   int              `json:"samples,omitempty"`
+	TimeoutMs int              `json:"timeout_ms,omitempty"`
+}
+
+// HopProbeResult holds RTT percentiles, jitter, and loss for one hop target.
+type HopProbeResult struct {
+	HopID    string  `json:"hop_id"`
+	Host     string  `json:"host"`
+	Port     int     `json:"port"`
+	OK       bool    `json:"ok"`
+	MinMs    float64 `json:"min_ms"`
+	AvgMs    float64 `json:"avg_ms"`
+	P50Ms    float64 `json:"p50_ms"`
+	P95Ms    float64 `json:"p95_ms"`
+	JitterMs float64 `json:"jitter_ms"`
+	LossPct  float64 `json:"loss_pct"`
+	Error    string  `json:"error,omitempty"`
+}
+
+// ForwardHopProbeResultPayload returns per-hop latency probe results.
+type ForwardHopProbeResultPayload struct {
+	TaskID  string           `json:"task_id"`
+	Results []HopProbeResult `json:"results"`
+}
+
+// ForwardIperf3Payload requests an ephemeral speedtest server or client run.
+type ForwardIperf3Payload struct {
+	TaskID      string `json:"task_id"`
+	Action      string `json:"action"` // "start_server" | "run_client"
+	ListenPort  int    `json:"listen_port,omitempty"`
+	TTLSec      int    `json:"ttl_sec,omitempty"`
+	TargetHost  string `json:"target_host,omitempty"`
+	TargetPort  int    `json:"target_port,omitempty"`
+	DurationSec int    `json:"duration_sec,omitempty"`
+	Streams     int    `json:"streams,omitempty"`
+	Reverse     bool   `json:"reverse,omitempty"`
+	Token       string `json:"token,omitempty"`
+}
+
+// ForwardIperf3ResultPayload returns ephemeral server port or throughput metrics.
+type ForwardIperf3ResultPayload struct {
+	TaskID      string  `json:"task_id"`
+	OK          bool    `json:"ok"`
+	ListenPort  int     `json:"listen_port,omitempty"`
+	Engine      string  `json:"engine,omitempty"` // "iperf3" | "builtin-tcp"
+	MbpsUp      float64 `json:"mbps_up,omitempty"`
+	MbpsDown    float64 `json:"mbps_down,omitempty"`
+	Bytes       int64   `json:"bytes,omitempty"`
+	Retransmits int     `json:"retransmits,omitempty"`
+	RTTMs       float64 `json:"rtt_ms,omitempty"`
+	Error       string  `json:"error,omitempty"`
+}
+
+// CNPingTarget identifies a Chinese carrier province anchor for latency probing.
+type CNPingTarget struct {
+	ID       string `json:"id"`
+	Province string `json:"province"`
+	Carrier  string `json:"carrier"` // "CT" | "CU" | "CM"
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+}
+
+// GFWTarget identifies an endpoint to check for reachability.
+type GFWTarget struct {
+	NodeKey  string `json:"node_key"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol,omitempty"` // "tcp" | "tls"
+}
+
+// ProbeNetcheckPayload triggers an on-demand netcheck inspection task.
+type ProbeNetcheckPayload struct {
+	TaskID         string         `json:"task_id"`
+	RunCNPing      bool           `json:"run_cn_ping"`
+	CNTargets      []CNPingTarget `json:"cn_targets,omitempty"`
+	PingSamples    int            `json:"ping_samples,omitempty"`
+	RunReturnRoute bool           `json:"run_return_route"`
+	RunMediaUnlock bool           `json:"run_media_unlock"`
+	UnlockItems    []string       `json:"unlock_items,omitempty"`
+	GFWTargets     []GFWTarget    `json:"gfw_targets,omitempty"`
+	TimeoutMs      int            `json:"timeout_ms,omitempty"`
+}
+
+// CNPingResult reports multi-sample latency stats for one carrier anchor.
+type CNPingResult struct {
+	ID       string  `json:"id"`
+	Province string  `json:"province"`
+	Carrier  string  `json:"carrier"`
+	MinMs    float64 `json:"min_ms"`
+	AvgMs    float64 `json:"avg_ms"`
+	P50Ms    float64 `json:"p50_ms"`
+	P95Ms    float64 `json:"p95_ms"`
+	JitterMs float64 `json:"jitter_ms"`
+	LossPct  float64 `json:"loss_pct"`
+	Error    string  `json:"error,omitempty"`
+}
+
+// ReturnRouteResult classifies the return path for a Chinese carrier.
+type ReturnRouteResult struct {
+	Carrier     string   `json:"carrier"`
+	RouteCode   string   `json:"route_code"`
+	RouteLabel  string   `json:"route_label"`
+	ASN         string   `json:"asn"`
+	HopsSummary []string `json:"hops_summary"`
+	Error       string   `json:"error,omitempty"`
+}
+
+// MediaUnlockResult reports unlock availability for one streaming/AI/platform item.
+type MediaUnlockResult struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Category  string `json:"category"` // "streaming" | "ai" | "platform"
+	Status    string `json:"status"`   // "yes" | "no" | "originals_only" | "region_limited" | "error"
+	Region    string `json:"region,omitempty"`
+	LatencyMs int64  `json:"latency_ms"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+// GFWCheckResult reports TCP/TLS reachability for one target node.
+type GFWCheckResult struct {
+	NodeKey   string `json:"node_key"`
+	Host      string `json:"host"`
+	Port      int    `json:"port"`
+	Reachable bool   `json:"reachable"`
+	LatencyMs int64  `json:"latency_ms"`
+	Error     string `json:"error,omitempty"`
+}
+
+// ProbeNetcheckResultPayload returns results for an on-demand netcheck task.
+type ProbeNetcheckResultPayload struct {
+	TaskID       string              `json:"task_id"`
+	CheckedAt    int64               `json:"checked_at"`
+	CNPing       []CNPingResult      `json:"cn_ping,omitempty"`
+	ReturnRoutes []ReturnRouteResult `json:"return_routes,omitempty"`
+	MediaUnlock  []MediaUnlockResult `json:"media_unlock,omitempty"`
+	GFWChecks    []GFWCheckResult    `json:"gfw_checks,omitempty"`
 	Error        string              `json:"error,omitempty"`
 }
