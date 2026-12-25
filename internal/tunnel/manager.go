@@ -15,26 +15,48 @@ import (
 	"github.com/AoiTrace/subseek-agent/internal/protocol"
 )
 
+const defaultTunnelRetryInterval = 2 * time.Second
+
+type degradedTunnelServer struct {
+	spec protocol.TunnelServerSpec
+	err  string
+}
+
+type degradedTunnelClient struct {
+	spec protocol.TunnelClientSpec
+	err  string
+}
+
 // Manager owns active reverse tunnel servers and clients.
 // When neither servers nor clients are enabled, zero background goroutines run.
 type Manager struct {
-	syncMu        sync.Mutex
-	mu            sync.Mutex
-	runtimeCtx    context.Context
-	runtimeCancel context.CancelFunc
-	servers       map[string]*TunnelServer
-	clients       map[string]*TunnelClient
-	version       int64
+	syncMu              sync.Mutex
+	mu                  sync.Mutex
+	runtimeCtx          context.Context
+	runtimeCancel       context.CancelFunc
+	servers             map[string]*TunnelServer
+	clients             map[string]*TunnelClient
+	degradedServers     map[string]degradedTunnelServer
+	degradedClients     map[string]degradedTunnelClient
+	recoveryRunning     bool
+	recoveryWG          sync.WaitGroup
+	RetryInterval       time.Duration
+	onBeforeServerStart func(protocol.TunnelServerSpec) // tests only
+	onBeforeClientStart func(protocol.TunnelClientSpec) // tests only
+	version             int64
 }
 
 // NewManager creates an idle tunnel Manager with zero background goroutines.
 func NewManager() *Manager {
 	rctx, rcancel := context.WithCancel(context.Background())
 	return &Manager{
-		runtimeCtx:    rctx,
-		runtimeCancel: rcancel,
-		servers:       make(map[string]*TunnelServer),
-		clients:       make(map[string]*TunnelClient),
+		runtimeCtx:      rctx,
+		runtimeCancel:   rcancel,
+		servers:         make(map[string]*TunnelServer),
+		clients:         make(map[string]*TunnelClient),
+		degradedServers: make(map[string]degradedTunnelServer),
+		degradedClients: make(map[string]degradedTunnelClient),
+		RetryInterval:   defaultTunnelRetryInterval,
 	}
 }
 
@@ -192,7 +214,22 @@ func (m *Manager) Sync(_ context.Context, req protocol.TunnelSyncPayload) protoc
 	for id, tc := range m.clients {
 		oldClients[id] = tc
 	}
+	beforeServerStart := m.onBeforeServerStart
+	beforeClientStart := m.onBeforeClientStart
 	m.mu.Unlock()
+
+	callStartServer := func(spec protocol.TunnelServerSpec) (*TunnelServer, error) {
+		if beforeServerStart != nil {
+			beforeServerStart(spec)
+		}
+		return StartTunnelServer(runtimeCtx, spec)
+	}
+	callStartClient := func(spec protocol.TunnelClientSpec) (*TunnelClient, error) {
+		if beforeClientStart != nil {
+			beforeClientStart(spec)
+		}
+		return StartTunnelClient(runtimeCtx, spec)
+	}
 
 	nextServers := make(map[string]*TunnelServer, len(desiredServers))
 	toStopServers := make(map[string]*TunnelServer)
@@ -230,7 +267,7 @@ func (m *Manager) Sync(_ context.Context, req protocol.TunnelSyncPayload) protoc
 
 	startedServersA := make([]*TunnelServer, 0, len(nonConflictServers))
 	for _, spec := range nonConflictServers {
-		ts, err := StartTunnelServer(runtimeCtx, spec)
+		ts, err := callStartServer(spec)
 		if err != nil {
 			for _, s := range startedServersA {
 				s.Close()
@@ -243,22 +280,32 @@ func (m *Manager) Sync(_ context.Context, req protocol.TunnelSyncPayload) protoc
 
 	stoppedServersB := make([]*TunnelServer, 0, len(conflictOldServerIDs))
 	startedServersB := make([]*TunnelServer, 0, len(conflictServers))
-	rollbackServers := func() {
+	rollbackServers := func() []error {
 		for _, s := range startedServersB {
 			s.Close()
 		}
 		for _, s := range startedServersA {
 			s.Close()
 		}
+		var rbErrs []error
+		needRecovery := false
 		m.mu.Lock()
 		for _, old := range stoppedServersB {
 			if restored, rerr := StartTunnelServer(runtimeCtx, old.spec); rerr == nil {
 				m.servers[old.spec.TunnelID] = restored
+				delete(m.degradedServers, old.spec.TunnelID)
 			} else {
 				delete(m.servers, old.spec.TunnelID)
+				m.degradedServers[old.spec.TunnelID] = degradedTunnelServer{spec: old.spec, err: rerr.Error()}
+				rbErrs = append(rbErrs, fmt.Errorf("rollback server %s: %w", old.spec.TunnelID, rerr))
+				needRecovery = true
 			}
 		}
+		if needRecovery {
+			m.ensureRecoveryLoopLocked(runtimeCtx)
+		}
 		m.mu.Unlock()
+		return rbErrs
 	}
 
 	if len(conflictServers) > 0 {
@@ -270,10 +317,10 @@ func (m *Manager) Sync(_ context.Context, req protocol.TunnelSyncPayload) protoc
 			stoppedServersB = append(stoppedServersB, old)
 		}
 		for _, spec := range conflictServers {
-			ts, err := StartTunnelServer(runtimeCtx, spec)
+			ts, err := callStartServer(spec)
 			if err != nil {
-				rollbackServers()
-				return m.failStatus(req.Version, err)
+				rbErrs := rollbackServers()
+				return m.failStatus(req.Version, errors.Join(append([]error{err}, rbErrs...)...))
 			}
 			startedServersB = append(startedServersB, ts)
 			nextServers[spec.TunnelID] = ts
@@ -308,27 +355,37 @@ func (m *Manager) Sync(_ context.Context, req protocol.TunnelSyncPayload) protoc
 
 	startedClients := make([]*TunnelClient, 0, len(toStartClients))
 	stoppedClientsMod := make([]*TunnelClient, 0, len(modifiedClients))
-	rollbackAll := func() {
+	rollbackAll := func() []error {
 		for _, c := range startedClients {
 			c.Close()
 		}
+		var rbErrs []error
+		needRecovery := false
 		m.mu.Lock()
 		for _, old := range stoppedClientsMod {
 			if restored, rerr := StartTunnelClient(runtimeCtx, old.spec); rerr == nil {
 				m.clients[old.spec.TunnelID] = restored
+				delete(m.degradedClients, old.spec.TunnelID)
 			} else {
 				delete(m.clients, old.spec.TunnelID)
+				m.degradedClients[old.spec.TunnelID] = degradedTunnelClient{spec: old.spec, err: rerr.Error()}
+				rbErrs = append(rbErrs, fmt.Errorf("rollback client %s: %w", old.spec.TunnelID, rerr))
+				needRecovery = true
 			}
 		}
+		if needRecovery {
+			m.ensureRecoveryLoopLocked(runtimeCtx)
+		}
 		m.mu.Unlock()
-		rollbackServers()
+		rbErrs = append(rbErrs, rollbackServers()...)
+		return rbErrs
 	}
 
 	for _, spec := range addedClients {
-		tc, err := StartTunnelClient(runtimeCtx, spec)
+		tc, err := callStartClient(spec)
 		if err != nil {
-			rollbackAll()
-			return m.failStatus(req.Version, err)
+			rbErrs := rollbackAll()
+			return m.failStatus(req.Version, errors.Join(append([]error{err}, rbErrs...)...))
 		}
 		startedClients = append(startedClients, tc)
 		nextClients[spec.TunnelID] = tc
@@ -338,10 +395,10 @@ func (m *Manager) Sync(_ context.Context, req protocol.TunnelSyncPayload) protoc
 			old.Close()
 			stoppedClientsMod = append(stoppedClientsMod, old)
 		}
-		tc, err := StartTunnelClient(runtimeCtx, spec)
+		tc, err := callStartClient(spec)
 		if err != nil {
-			rollbackAll()
-			return m.failStatus(req.Version, err)
+			rbErrs := rollbackAll()
+			return m.failStatus(req.Version, errors.Join(append([]error{err}, rbErrs...)...))
 		}
 		startedClients = append(startedClients, tc)
 		nextClients[spec.TunnelID] = tc
@@ -369,14 +426,140 @@ func (m *Manager) Sync(_ context.Context, req protocol.TunnelSyncPayload) protoc
 	m.mu.Lock()
 	m.servers = nextServers
 	m.clients = nextClients
+	for id := range m.degradedServers {
+		if _, active := nextServers[id]; active {
+			delete(m.degradedServers, id)
+			continue
+		}
+		if _, stillDesired := desiredServers[id]; !stillDesired {
+			delete(m.degradedServers, id)
+		}
+	}
+	for id := range m.degradedClients {
+		if _, active := nextClients[id]; active {
+			delete(m.degradedClients, id)
+			continue
+		}
+		if _, stillDesired := desiredClients[id]; !stillDesired {
+			delete(m.degradedClients, id)
+		}
+	}
 	m.version = req.Version
 	m.mu.Unlock()
 
 	return m.Status()
 }
 
-// Status reports active servers and currently connected clients.
+func (m *Manager) retryInterval() time.Duration {
+	if m.RetryInterval > 0 {
+		return m.RetryInterval
+	}
+	return defaultTunnelRetryInterval
+}
+
+func (m *Manager) ensureRecoveryLoopLocked(runtimeCtx context.Context) {
+	if m.recoveryRunning || runtimeCtx == nil {
+		return
+	}
+	m.recoveryRunning = true
+	interval := m.retryInterval()
+	m.recoveryWG.Add(1)
+	go func() {
+		defer m.recoveryWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runtimeCtx.Done():
+				m.mu.Lock()
+				m.recoveryRunning = false
+				m.mu.Unlock()
+				return
+			case <-ticker.C:
+				m.recoverDegraded()
+				m.mu.Lock()
+				if len(m.degradedServers) == 0 && len(m.degradedClients) == 0 {
+					m.recoveryRunning = false
+					m.mu.Unlock()
+					return
+				}
+				m.mu.Unlock()
+			}
+		}
+	}()
+}
+
+// recoverDegraded attempts to restore any degraded tunnel servers/clients whose rollback failed.
+func (m *Manager) recoverDegraded() {
+	if !m.syncMu.TryLock() {
+		return
+	}
+	defer m.syncMu.Unlock()
+
+	m.mu.Lock()
+	if (len(m.degradedServers) == 0 && len(m.degradedClients) == 0) || m.runtimeCtx == nil || m.runtimeCtx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	srvSnap := make([]degradedTunnelServer, 0, len(m.degradedServers))
+	for _, d := range m.degradedServers {
+		srvSnap = append(srvSnap, d)
+	}
+	cliSnap := make([]degradedTunnelClient, 0, len(m.degradedClients))
+	for _, d := range m.degradedClients {
+		cliSnap = append(cliSnap, d)
+	}
+	runtimeCtx := m.runtimeCtx
+	m.mu.Unlock()
+
+	for _, d := range srvSnap {
+		restored, err := StartTunnelServer(runtimeCtx, d.spec)
+		if err != nil {
+			m.mu.Lock()
+			if cur, ok := m.degradedServers[d.spec.TunnelID]; ok {
+				cur.err = err.Error()
+				m.degradedServers[d.spec.TunnelID] = cur
+			}
+			m.mu.Unlock()
+			continue
+		}
+		m.mu.Lock()
+		if _, stillDegraded := m.degradedServers[d.spec.TunnelID]; stillDegraded && m.runtimeCtx == runtimeCtx {
+			m.servers[d.spec.TunnelID] = restored
+			delete(m.degradedServers, d.spec.TunnelID)
+			m.mu.Unlock()
+		} else {
+			m.mu.Unlock()
+			restored.Close()
+		}
+	}
+
+	for _, d := range cliSnap {
+		restored, err := StartTunnelClient(runtimeCtx, d.spec)
+		if err != nil {
+			m.mu.Lock()
+			if cur, ok := m.degradedClients[d.spec.TunnelID]; ok {
+				cur.err = err.Error()
+				m.degradedClients[d.spec.TunnelID] = cur
+			}
+			m.mu.Unlock()
+			continue
+		}
+		m.mu.Lock()
+		if _, stillDegraded := m.degradedClients[d.spec.TunnelID]; stillDegraded && m.runtimeCtx == runtimeCtx {
+			m.clients[d.spec.TunnelID] = restored
+			delete(m.degradedClients, d.spec.TunnelID)
+			m.mu.Unlock()
+		} else {
+			m.mu.Unlock()
+			restored.Close()
+		}
+	}
+}
+
+// Status reports active servers, currently connected clients, and any degraded entries.
 func (m *Manager) Status() protocol.TunnelSyncResultPayload {
+	m.recoverDegraded()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	activeServers := make([]string, 0, len(m.servers))
@@ -393,24 +576,44 @@ func (m *Manager) Status() protocol.TunnelSyncResultPayload {
 	}
 	sort.Strings(connectedClients)
 
+	var degradedServers []string
+	if len(m.degradedServers) > 0 {
+		degradedServers = make([]string, 0, len(m.degradedServers))
+		for id := range m.degradedServers {
+			degradedServers = append(degradedServers, id)
+		}
+		sort.Strings(degradedServers)
+	}
+	var degradedClients []string
+	if len(m.degradedClients) > 0 {
+		degradedClients = make([]string, 0, len(m.degradedClients))
+		for id := range m.degradedClients {
+			degradedClients = append(degradedClients, id)
+		}
+		sort.Strings(degradedClients)
+	}
+
 	return protocol.TunnelSyncResultPayload{
 		OK:               true,
 		Version:          m.version,
 		ActiveServers:    activeServers,
 		ConnectedClients: connectedClients,
+		DegradedServers:  degradedServers,
+		DegradedClients:  degradedClients,
 	}
 }
 
 // Close shuts down all tunnel servers and clients and waits for complete exit.
 func (m *Manager) Close() error {
 	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
 	m.mu.Lock()
 	servers := m.servers
 	clients := m.clients
 	cancel := m.runtimeCancel
 	m.servers = make(map[string]*TunnelServer)
 	m.clients = make(map[string]*TunnelClient)
+	m.degradedServers = make(map[string]degradedTunnelServer)
+	m.degradedClients = make(map[string]degradedTunnelClient)
 	m.runtimeCtx = nil
 	m.runtimeCancel = nil
 	m.mu.Unlock()
@@ -418,6 +621,8 @@ func (m *Manager) Close() error {
 	if cancel != nil {
 		cancel()
 	}
+	m.syncMu.Unlock()
+	m.recoveryWG.Wait()
 	for _, c := range clients {
 		c.Close()
 	}

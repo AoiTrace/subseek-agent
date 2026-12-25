@@ -154,9 +154,10 @@ func TestWSModeEndToEnd(t *testing.T) {
 			ackServerID.Store(info.ServerID)
 		},
 		StatsProvider: func() *protocol.StatsReportPayload {
+			now := time.Now().UTC().Unix()
 			return &protocol.StatsReportPayload{
-				WindowStart: 100,
-				WindowEnd:   101,
+				WindowStart: now - 15,
+				WindowEnd:   now,
 				UserDeltas:  []protocol.UserTrafficDelta{{Email: "alice", UpBytes: 100, OnlineIPs: []string{"1.2.3.4"}}},
 				NICDelta:    protocol.NICDelta{Rx: 50, Tx: 60},
 			}
@@ -329,7 +330,8 @@ func TestHTTPCommandsObjectAndPullModeContract(t *testing.T) {
 		PullInterval:  30 * time.Millisecond,
 		StatsInterval: 50 * time.Millisecond,
 		StatsProvider: func() *protocol.StatsReportPayload {
-			return &protocol.StatsReportPayload{WindowStart: 1, WindowEnd: 2}
+			now := time.Now().UTC().Unix()
+			return &protocol.StatsReportPayload{WindowStart: now - 15, WindowEnd: now}
 		},
 		Handler: func(ctx context.Context, env protocol.Envelope) (*protocol.Envelope, error) {
 			syncHits.Add(1)

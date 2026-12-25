@@ -40,6 +40,12 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
             VERSION="0.0.0-${GITHUB_SHA::7}"
+          else
+            CODE_VERSION="$(sed -nE 's/^var Version = "([^"]+)"/\1/p' cmd/subseek-agent/main.go | head -n 1)"
+            if [[ -z "${CODE_VERSION}" || "${VERSION}" != "${CODE_VERSION}" ]]; then
+              echo "Version mismatch: tag=${VERSION} cmd/subseek-agent/main.go=${CODE_VERSION}" >&2
+              exit 1
+            fi
           fi
           mkdir -p dist
           TARGETS=(

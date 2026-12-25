@@ -28,16 +28,17 @@ import (
 )
 
 // Version is injected at build time via -ldflags "-X main.Version=...".
-var Version = "0.1.0-dev"
+var Version = "0.1.0"
 
 type agentRuntime struct {
 	mu          sync.Mutex
 	windowStart time.Time
 
-	cfg        *config.Config
-	registry   *limiter.Registry
-	xrayCtrl   *xray.Controller
-	nginxDep   *nginx.Deployer
+	cfg         *config.Config
+	registry    *limiter.Registry
+	xrayCtrl    *xray.Controller
+	extBaseline *xray.ExternalStatsBaseline
+	nginxDep    *nginx.Deployer
 	fwdMgr     *forward.Manager
 	tunnelMgr  *tunnel.Manager
 	linkSvc    *linktest.Service
@@ -53,6 +54,11 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 	reg := limiter.NewRegistry()
 	ext := xray.NewExternalManager(cfg.XrayServiceName, cfg.XrayBinary, cfg.XrayConfDir, cfg.XrayAPIAddr)
 	xrayCtrl := xray.NewController(cfg.XrayMode, reg, ext, cfg.GeoDataDir, cfg.GeoIPURL, cfg.GeoSiteURL)
+	extBaseline, berr := xray.NewExternalStatsBaseline(cfg.StatsBaselinePath)
+	if berr != nil {
+		log.Printf("subseek-agent: load external stats baseline failed: %v", berr)
+		extBaseline, _ = xray.NewExternalStatsBaseline("")
+	}
 	nginxDep := nginx.NewDeployer(cfg.NginxConfDir, cfg.NginxCertDir, cfg.NginxBin)
 	fwdMgr := forward.NewManager(cfg.ForwardEngine)
 	tunnelMgr := tunnel.NewManager()
@@ -76,6 +82,7 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 		cfg:         cfg,
 		registry:    reg,
 		xrayCtrl:    xrayCtrl,
+		extBaseline: extBaseline,
 		nginxDep:    nginxDep,
 		fwdMgr:      fwdMgr,
 		tunnelMgr:   tunnelMgr,
@@ -257,6 +264,11 @@ func (a *agentRuntime) capabilities() []string {
 }
 
 func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
+	rep, _, _, _ := a.buildStatsReportWithBaseline()
+	return rep
+}
+
+func (a *agentRuntime) buildStatsReportWithBaseline() (*protocol.StatsReportPayload, bool, xray.CounterBaseline, bool) {
 	now := time.Now().UTC()
 	a.mu.Lock()
 	winStart := a.windowStart.Unix()
@@ -265,6 +277,11 @@ func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
 
 	userDeltas := a.registry.SnapshotAndReset(now)
 	var inboundDeltas []protocol.InboundTrafficDelta
+	var (
+		extReadOK bool
+		nextBase  xray.CounterBaseline
+		changed   bool
+	)
 
 	if a.xrayCtrl.Mode() == xray.ModeEmbedded && a.xrayCtrl.Embedded().IsRunning() {
 		traffic, inbTraffic, online := a.xrayCtrl.Embedded().ReadAllStats(true)
@@ -282,22 +299,50 @@ func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
 	} else if a.xrayCtrl.Mode() == xray.ModeExternal && a.xrayCtrl.External() != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		ext := a.xrayCtrl.External()
-		userTraffic, uerr := ext.QueryUserStats(ctx, true)
-		online, _ := ext.QueryOnlineIPs(ctx)
-		if uerr == nil && (len(userTraffic) > 0 || len(online) > 0) {
-			userDeltas = mergeStatsUserDeltas(userDeltas, userTraffic, online)
+		// Strictly non-destructive reads (reset=false) paired with persistent monotonic baselines.
+		userTotals, uerr := ext.QueryUserStats(ctx, false)
+		inbTotals, ierr := ext.QueryInboundStats(ctx, false)
+		outTotals, outErr := ext.QueryOutboundStats(ctx, false)
+		online, oerr := ext.QueryOnlineIPs(ctx)
+		cancel()
+
+		if oerr != nil {
+			log.Printf("subseek-agent: external QueryOnlineIPs failed: %v", oerr)
 		}
-		if inbTraffic, err := ext.QueryInboundStats(ctx, true); err == nil && len(inbTraffic) > 0 {
-			inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(inbTraffic))
-			for tag, td := range inbTraffic {
-				inboundDeltas = append(inboundDeltas, protocol.InboundTrafficDelta{
-					Tag:       tag,
-					UpBytes:   td[0],
-					DownBytes: td[1],
+		if uerr != nil {
+			log.Printf("subseek-agent: external QueryUserStats failed: %v", uerr)
+		}
+		if ierr != nil {
+			log.Printf("subseek-agent: external QueryInboundStats failed: %v", ierr)
+		}
+		if outErr != nil {
+			log.Printf("subseek-agent: external QueryOutboundStats failed: %v", outErr)
+		}
+
+		if uerr == nil && ierr == nil && outErr == nil {
+			extReadOK = true
+			uDelta, iDelta, _, nb := a.extBaseline.ComputeDeltas(userTotals, inbTotals, outTotals)
+			nextBase = nb
+			changed = a.extBaseline.Changed(nb)
+			if len(uDelta) > 0 || len(online) > 0 {
+				userDeltas = mergeStatsUserDeltas(userDeltas, uDelta, online)
+			}
+			if len(iDelta) > 0 {
+				inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(iDelta))
+				for tag, td := range iDelta {
+					inboundDeltas = append(inboundDeltas, protocol.InboundTrafficDelta{
+						Tag:       tag,
+						UpBytes:   td[0],
+						DownBytes: td[1],
+					})
+				}
+				sort.Slice(inboundDeltas, func(i, j int) bool {
+					return inboundDeltas[i].Tag < inboundDeltas[j].Tag
 				})
 			}
+		} else if len(online) > 0 {
+			userDeltas = mergeStatsUserDeltas(userDeltas, nil, online)
 		}
-		cancel()
 	}
 
 	metrics := a.collector.Collect()
@@ -311,7 +356,23 @@ func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
 			Rx: metrics.NICDeltaRx,
 			Tx: metrics.NICDeltaTx,
 		},
+	}, extReadOK, nextBase, changed
+}
+
+func (a *agentRuntime) collectAndEnqueueStats(enqueue func(*protocol.StatsReportPayload) (*protocol.StatsReportPayload, error)) error {
+	report, extReadOK, nextBase, changed := a.buildStatsReportWithBaseline()
+	if report == nil {
+		return nil
 	}
+	if _, err := enqueue(report); err != nil {
+		return err
+	}
+	if extReadOK && changed {
+		if err := a.extBaseline.Commit(nextBase); err != nil {
+			return fmt.Errorf("commit external stats baseline: %w", err)
+		}
+	}
+	return nil
 }
 
 type userInboundKey struct {
@@ -538,6 +599,9 @@ func run(args []string) error {
 		return nil
 	}
 
+	if cfg.StatsBaselinePath == "" {
+		cfg.StatsBaselinePath = cfg.EffectiveStatsBaselinePath()
+	}
 	rt := newAgentRuntime(cfg)
 	defer rt.close()
 
@@ -566,7 +630,7 @@ func run(args []string) error {
 		TLSInsecureSkipVerify: cfg.TLSInsecureSkipVerify,
 		Capabilities:          rt.capabilities(),
 		MetricsProvider:       rt.collector.Collect,
-		StatsProvider:         rt.buildStatsReport,
+		StatsCommitProvider:   rt.collectAndEnqueueStats,
 		StatsQueuePath:        cfg.EffectiveStatsQueuePath(),
 		XrayStatusFn: func() (string, bool, int, int) {
 			return rt.xrayCtrl.Status(ctx)

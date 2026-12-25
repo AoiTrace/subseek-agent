@@ -1,16 +1,19 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 
 	"github.com/AoiTrace/subseek-agent/internal/limiter"
 	wproto "github.com/AoiTrace/subseek-agent/internal/protocol"
+	"github.com/xtls/xray-core/infra/conf/serial"
 )
 
 const (
@@ -20,7 +23,10 @@ const (
 
 // Controller coordinates embedded Xray-core-mmwx and external Xray gRPC runtimes,
 // including lossless online mode switching (external <-> embedded).
+// All mutating lifecycle operations (SyncConfig, SwitchMode, StartLast, Stop) are
+// serialized end-to-end under opMu; mu protects only short in-memory state reads/writes.
 type Controller struct {
+	opMu          sync.Mutex
 	mu            sync.Mutex
 	mode          string
 	configVersion int64
@@ -100,6 +106,8 @@ func (c *Controller) Status(ctx context.Context) (mode string, running bool, act
 
 // StartLast starts embedded Xray using lastJSON or external service.
 func (c *Controller) StartLast(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	c.mu.Lock()
 	mode := c.mode
 	emb := c.embedded
@@ -120,6 +128,8 @@ func (c *Controller) StartLast(ctx context.Context) error {
 
 // Stop stops the active runtime (embedded or external).
 func (c *Controller) Stop(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	c.mu.Lock()
 	mode := c.mode
 	emb := c.embedded
@@ -146,7 +156,8 @@ func (c *Controller) External() *ExternalManager { return c.external }
 // Close shuts down the embedded instance if running.
 func (c *Controller) Close() error { return c.embedded.Close() }
 
-// SwitchMode performs online switching between "embedded" and "external" modes.
+// SwitchMode performs online switching between "embedded" and "external" modes,
+// automatically restoring backed-up external configs and previously active runtimes on error.
 func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPayload) wproto.XrayModeSwitchResultPayload {
 	target := req.TargetMode
 	if target != ModeEmbedded && target != ModeExternal {
@@ -157,26 +168,33 @@ func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPa
 		}
 	}
 
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	prevMode := c.mode
+	lastJSON := append([]byte(nil), c.lastJSON...)
+	geoDirDefault := c.geoDir
+	geoIPDefault := c.geoIPURL
+	geoSiteDefault := c.geoSiteURL
+	allowInsecure := c.allowInsecure
+	emb := c.embedded
+	ext := c.external
+	c.mu.Unlock()
 
 	if target == ModeEmbedded {
-		if c.external != nil {
-			_ = c.external.Stop(ctx)
-		}
-
 		confDir := req.ConfDir
-		if confDir == "" && c.external != nil {
-			confDir = c.external.ConfDir
+		if confDir == "" && ext != nil {
+			confDir = ext.ConfDir
 		}
 		var cfgBytes []byte
 		mergedCount := 0
 		if len(req.ConfigJSON) > 0 {
 			cfgBytes = req.ConfigJSON
-		} else if confDir != "" && (req.MergeConfDir || len(c.lastJSON) == 0) {
+		} else if confDir != "" && (req.MergeConfDir || len(lastJSON) == 0) {
 			merged, n, err := MergeConfDir(confDir)
 			if err != nil {
-				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: c.mode, Error: err.Error()}
+				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: err.Error()}
 			}
 			if len(merged) > 0 {
 				cfgBytes = merged
@@ -184,42 +202,70 @@ func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPa
 			}
 		}
 		if len(cfgBytes) == 0 {
-			cfgBytes = c.lastJSON
+			cfgBytes = lastJSON
 		}
 		if len(cfgBytes) == 0 {
-			return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: c.mode, Error: "no xray config available to start embedded mode"}
+			return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: "no xray config available to start embedded mode"}
+		}
+
+		// Preflight validate candidate config BEFORE stopping external Xray.
+		if _, err := serial.LoadJSONConfig(bytes.NewReader(cfgBytes)); err != nil {
+			return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: fmt.Sprintf("preflight embedded config validation failed: %v", err)}
 		}
 
 		geoDir := req.GeoDataDir
 		if geoDir == "" {
-			geoDir = c.geoDir
+			geoDir = geoDirDefault
 		}
 		geoIPURL := req.EffectiveGeoIPURL()
 		if geoIPURL == "" {
-			geoIPURL = c.geoIPURL
+			geoIPURL = geoIPDefault
 		}
 		geoSiteURL := req.EffectiveGeoSiteURL()
 		if geoSiteURL == "" {
-			geoSiteURL = c.geoSiteURL
+			geoSiteURL = geoSiteDefault
 		}
 		geoReady := false
 		if req.EnsureGeoData {
-			if err := EnsureGeoDataWithOptions(ctx, geoDir, geoIPURL, geoSiteURL, true, c.allowInsecure); err != nil {
-				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: c.mode, Error: err.Error()}
+			if err := EnsureGeoDataWithOptions(ctx, geoDir, geoIPURL, geoSiteURL, true, allowInsecure); err != nil {
+				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: err.Error()}
 			}
 			geoReady = true
-			c.embedded.geoDataDir = geoDir
 		} else if geoDir != "" {
 			if err := EnsureGeoDataWithOptions(ctx, geoDir, "", "", false, false); err == nil {
 				geoReady = true
 			}
 		}
 
-		if err := c.embedded.StartJSON(cfgBytes); err != nil {
-			return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: c.mode, GeoDataReady: geoReady, Error: err.Error()}
+		stoppedExt := false
+		if prevMode == ModeExternal && ext != nil {
+			_ = ext.Stop(ctx)
+			stoppedExt = true
 		}
+		if geoReady && req.EnsureGeoData {
+			emb.mu.Lock()
+			emb.geoDataDir = geoDir
+			emb.mu.Unlock()
+		}
+
+		if err := emb.StartJSON(cfgBytes); err != nil {
+			errs := []error{err}
+			if stoppedExt && ext != nil {
+				if rerr := ext.Start(ctx); rerr != nil {
+					errs = append(errs, fmt.Errorf("rollback restart external xray failed: %w", rerr))
+				}
+			}
+			return wproto.XrayModeSwitchResultPayload{
+				OK:           false,
+				ActiveMode:   prevMode,
+				GeoDataReady: geoReady,
+				Error:        errors.Join(errs...).Error(),
+			}
+		}
+		c.mu.Lock()
 		c.mode = ModeEmbedded
 		c.lastJSON = append([]byte(nil), cfgBytes...)
+		c.mu.Unlock()
 		return wproto.XrayModeSwitchResultPayload{
 			OK:           true,
 			ActiveMode:   ModeEmbedded,
@@ -228,39 +274,115 @@ func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPa
 		}
 	}
 
+	// Switching to external mode.
 	cfgBytes := req.ConfigJSON
 	if len(cfgBytes) == 0 {
-		cfgBytes = c.embedded.RawConfig()
+		cfgBytes = emb.RawConfig()
 	}
 	if len(cfgBytes) == 0 {
-		cfgBytes = c.lastJSON
+		cfgBytes = lastJSON
 	}
-	if err := c.embedded.Stop(); err != nil {
-		return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: c.mode, Error: err.Error()}
-	}
-	if c.external != nil {
+
+	prevEmbRunning := emb.IsRunning()
+	prevEmbRaw := emb.RawConfig()
+
+	var (
+		prevConfDir string
+		backup      *ConfBackup
+	)
+	if ext != nil {
+		prevConfDir = ext.ConfDir
 		if req.ConfDir != "" {
-			c.external.ConfDir = req.ConfDir
+			ext.ConfDir = req.ConfDir
 		}
 		if len(cfgBytes) > 0 {
-			if _, err := c.external.WriteConfigAtomic(cfgBytes); err != nil {
-				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: c.mode, Error: err.Error()}
+			if _, err := serial.LoadJSONConfig(bytes.NewReader(cfgBytes)); err != nil {
+				ext.ConfDir = prevConfDir
+				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: fmt.Sprintf("preflight external config validation failed: %v", err)}
 			}
-			c.lastJSON = append([]byte(nil), cfgBytes...)
-		}
-		if err := c.external.Start(ctx); err != nil {
-			return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: c.mode, Error: err.Error()}
+			extCfgBytes, err := ext.EnsureExternalAPIConfig(cfgBytes)
+			if err != nil {
+				ext.ConfDir = prevConfDir
+				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: err.Error()}
+			}
+			if _, err := serial.LoadJSONConfig(bytes.NewReader(extCfgBytes)); err != nil {
+				ext.ConfDir = prevConfDir
+				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: fmt.Sprintf("preflight external config validation failed: %v", err)}
+			}
+			var berr error
+			backup, berr = ext.BackupConfDir()
+			if berr != nil {
+				ext.ConfDir = prevConfDir
+				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: berr.Error()}
+			}
+			dst, err := ext.WriteConfigAtomic(extCfgBytes)
+			if err != nil {
+				_ = backup.Restore()
+				ext.ConfDir = prevConfDir
+				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: err.Error()}
+			}
+			if err := ext.ValidateConfig(ctx, dst); err != nil {
+				errs := []error{err}
+				if rerr := backup.Restore(); rerr != nil {
+					errs = append(errs, fmt.Errorf("rollback restore confdir failed: %w", rerr))
+				}
+				ext.ConfDir = prevConfDir
+				return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: errors.Join(errs...).Error()}
+			}
 		}
 	}
+
+	if err := emb.Stop(); err != nil {
+		errs := []error{err}
+		if backup != nil {
+			if rerr := backup.Restore(); rerr != nil {
+				errs = append(errs, fmt.Errorf("rollback restore confdir failed: %w", rerr))
+			}
+		}
+		if ext != nil {
+			ext.ConfDir = prevConfDir
+		}
+		return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: errors.Join(errs...).Error()}
+	}
+
+	if ext != nil {
+		if err := ext.Start(ctx); err != nil {
+			errs := []error{err}
+			if backup != nil {
+				if rerr := backup.Restore(); rerr != nil {
+					errs = append(errs, fmt.Errorf("rollback restore confdir failed: %w", rerr))
+				}
+			}
+			ext.ConfDir = prevConfDir
+			if prevEmbRunning && len(prevEmbRaw) > 0 {
+				if rerr := emb.StartJSON(prevEmbRaw); rerr != nil {
+					errs = append(errs, fmt.Errorf("rollback restart embedded xray failed: %w", rerr))
+				}
+			}
+			return wproto.XrayModeSwitchResultPayload{OK: false, ActiveMode: prevMode, Error: errors.Join(errs...).Error()}
+		}
+	}
+
+	c.mu.Lock()
 	c.mode = ModeExternal
+	if len(cfgBytes) > 0 {
+		c.lastJSON = append([]byte(nil), cfgBytes...)
+	}
+	c.mu.Unlock()
 	return wproto.XrayModeSwitchResultPayload{OK: true, ActiveMode: ModeExternal}
 }
 
-// SyncConfig applies full or nested delta config syncs against the active runtime.
+// SyncConfig applies full or nested delta config syncs against the active runtime
+// under opMu with strict monotonic version guards and external auto-rollback.
 func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPayload) wproto.XrayConfigSyncResultPayload {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
 	ver := int64(req.Version)
 	c.mu.Lock()
 	mode := c.mode
+	haveVer := c.configVersion
+	haveHash := c.configHash
 	emb := c.embedded
 	ext := c.external
 	c.mu.Unlock()
@@ -268,25 +390,45 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 	if req.Mode == "full" {
 		rawCfg := req.EffectiveFullConfig()
 		if len(rawCfg) == 0 {
-			return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Error: "empty full_config for full sync"}
-		}
-		var err error
-		if mode == ModeEmbedded {
-			err = emb.StartJSON(rawCfg)
-		} else if ext != nil {
-			_, err = ext.WriteConfigAtomic(rawCfg)
-			if err == nil {
-				_ = ext.Stop(ctx)
-				err = ext.Start(ctx)
-			}
-		}
-		if err != nil {
-			return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Error: err.Error()}
+			return wproto.XrayConfigSyncResultPayload{OK: false, Version: haveVer, ConfigHash: haveHash, ActiveMode: mode, Error: "empty full_config for full sync"}
 		}
 		hash := strings.TrimSpace(req.ConfigHash)
 		if hash == "" {
 			sum := sha256.Sum256(rawCfg)
 			hash = hex.EncodeToString(sum[:])
+		}
+		if ver > 0 && haveVer > 0 {
+			if ver < haveVer {
+				return wproto.XrayConfigSyncResultPayload{
+					OK:         false,
+					Version:    haveVer,
+					ConfigHash: haveHash,
+					ActiveMode: mode,
+					Error:      fmt.Sprintf("stale full config version: got=%d current=%d", ver, haveVer),
+				}
+			}
+			if ver == haveVer {
+				if haveHash != "" && hash != haveHash {
+					return wproto.XrayConfigSyncResultPayload{
+						OK:         false,
+						Version:    haveVer,
+						ConfigHash: haveHash,
+						ActiveMode: mode,
+						Error:      fmt.Sprintf("config hash mismatch for version %d: got=%s current=%s", ver, hash, haveHash),
+					}
+				}
+				return wproto.XrayConfigSyncResultPayload{OK: true, Version: haveVer, ConfigHash: haveHash, ActiveMode: mode, Applied: 0}
+			}
+		}
+
+		var err error
+		if mode == ModeEmbedded {
+			err = emb.StartJSON(rawCfg)
+		} else if ext != nil {
+			err = applyExternalFullConfigWithRollback(ctx, ext, rawCfg)
+		}
+		if err != nil {
+			return wproto.XrayConfigSyncResultPayload{OK: false, Version: haveVer, ConfigHash: haveHash, ActiveMode: mode, Error: err.Error()}
 		}
 		c.mu.Lock()
 		c.lastJSON = append([]byte(nil), rawCfg...)
@@ -295,34 +437,31 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 		}
 		c.configHash = hash
 		c.mu.Unlock()
-		return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: hash, Applied: 1}
+		return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: hash, ActiveMode: mode, Applied: 1}
 	}
 
-	c.mu.Lock()
-	haveVer := c.configVersion
-	haveHash := c.configHash
-	c.mu.Unlock()
 	running := mode != ModeEmbedded || emb.IsRunning()
-	if !running || (req.BaseVersion > 0 && haveVer != req.BaseVersion) {
+	if !running || (req.BaseVersion > 0 && haveVer != req.BaseVersion) || (req.BaseVersion == 0 && ver > 0 && haveVer > 0 && ver <= haveVer) {
 		return wproto.XrayConfigSyncResultPayload{
 			OK:           false,
 			Version:      haveVer,
 			ConfigHash:   haveHash,
+			ActiveMode:   mode,
 			NeedFullSync: true,
-			Error:        fmt.Sprintf("baseline mismatch: have=%d want=%d running=%v", haveVer, req.BaseVersion, running),
+			Error:        fmt.Sprintf("baseline mismatch: have=%d want=%d req_ver=%d running=%v", haveVer, req.BaseVersion, ver, running),
 		}
 	}
 
 	d := req.Delta
 	if d == nil {
-		return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: haveHash, Applied: 0}
+		return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: haveHash, ActiveMode: mode, Applied: 0}
 	}
 
 	applied := 0
 	for _, tag := range d.RemoveInboundTags {
 		if mode == ModeEmbedded {
 			if err := emb.RemoveInbound(ctx, tag); err != nil {
-				return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Applied: applied, Error: err.Error()}
+				return wproto.XrayConfigSyncResultPayload{OK: false, Version: haveVer, ConfigHash: haveHash, ActiveMode: mode, Applied: applied, Error: err.Error()}
 			}
 			applied++
 		}
@@ -336,7 +475,7 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 				_ = emb.RemoveInbound(ctx, meta.Tag)
 			}
 			if err := emb.AddInboundJSON(raw); err != nil {
-				return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Applied: applied, Error: err.Error()}
+				return wproto.XrayConfigSyncResultPayload{OK: false, Version: haveVer, ConfigHash: haveHash, ActiveMode: mode, Applied: applied, Error: err.Error()}
 			}
 			applied++
 		}
@@ -344,7 +483,7 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 	for _, tag := range d.RemoveOutboundTags {
 		if mode == ModeEmbedded {
 			if err := emb.RemoveOutbound(ctx, tag); err != nil {
-				return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Applied: applied, Error: err.Error()}
+				return wproto.XrayConfigSyncResultPayload{OK: false, Version: haveVer, ConfigHash: haveHash, ActiveMode: mode, Applied: applied, Error: err.Error()}
 			}
 			applied++
 		}
@@ -358,7 +497,7 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 				_ = emb.RemoveOutbound(ctx, meta.Tag)
 			}
 			if err := emb.AddOutboundJSON(raw); err != nil {
-				return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Applied: applied, Error: err.Error()}
+				return wproto.XrayConfigSyncResultPayload{OK: false, Version: haveVer, ConfigHash: haveHash, ActiveMode: mode, Applied: applied, Error: err.Error()}
 			}
 			applied++
 		}
@@ -371,7 +510,15 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 			err = ext.AddUser(ctx, u)
 		}
 		if err != nil {
-			return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Applied: applied, Error: err.Error()}
+			return wproto.XrayConfigSyncResultPayload{
+				OK:           false,
+				Version:      haveVer,
+				ConfigHash:   haveHash,
+				ActiveMode:   mode,
+				NeedFullSync: errors.Is(err, ErrNeedFullSync),
+				Applied:      applied,
+				Error:        err.Error(),
+			}
 		}
 		applied++
 	}
@@ -383,7 +530,15 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 			err = ext.RemoveUser(ctx, u.EffectiveTag(), u.Email)
 		}
 		if err != nil {
-			return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Applied: applied, Error: err.Error()}
+			return wproto.XrayConfigSyncResultPayload{
+				OK:           false,
+				Version:      haveVer,
+				ConfigHash:   haveHash,
+				ActiveMode:   mode,
+				NeedFullSync: errors.Is(err, ErrNeedFullSync),
+				Applied:      applied,
+				Error:        err.Error(),
+			}
 		}
 		applied++
 	}
@@ -409,7 +564,7 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 				doc["routing"] = routing
 				if updated, err := json.Marshal(doc); err == nil {
 					if err := emb.StartJSON(updated); err != nil {
-						return wproto.XrayConfigSyncResultPayload{OK: false, Version: ver, Applied: applied, Error: err.Error()}
+						return wproto.XrayConfigSyncResultPayload{OK: false, Version: haveVer, ConfigHash: haveHash, ActiveMode: mode, Applied: applied, Error: err.Error()}
 					}
 					c.mu.Lock()
 					c.lastJSON = updated
@@ -428,7 +583,49 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 	}
 	curHash := c.configHash
 	c.mu.Unlock()
-	return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: curHash, Applied: applied}
+	return wproto.XrayConfigSyncResultPayload{OK: true, Version: ver, ConfigHash: curHash, ActiveMode: mode, Applied: applied}
+}
+
+func applyExternalFullConfigWithRollback(ctx context.Context, ext *ExternalManager, rawCfg []byte) error {
+	if _, err := serial.LoadJSONConfig(bytes.NewReader(rawCfg)); err != nil {
+		return fmt.Errorf("preflight external config validation failed: %w", err)
+	}
+	extCfg, err := ext.EnsureExternalAPIConfig(rawCfg)
+	if err != nil {
+		return err
+	}
+	if _, err := serial.LoadJSONConfig(bytes.NewReader(extCfg)); err != nil {
+		return fmt.Errorf("preflight external config validation failed: %w", err)
+	}
+	backup, err := ext.BackupConfDir()
+	if err != nil {
+		return err
+	}
+	dst, err := ext.WriteConfigAtomic(extCfg)
+	if err != nil {
+		if rerr := backup.Restore(); rerr != nil {
+			return errors.Join(err, fmt.Errorf("rollback restore confdir failed: %w", rerr))
+		}
+		return err
+	}
+	if err := ext.ValidateConfig(ctx, dst); err != nil {
+		if rerr := backup.Restore(); rerr != nil {
+			return errors.Join(err, fmt.Errorf("rollback restore confdir failed: %w", rerr))
+		}
+		return err
+	}
+	_ = ext.Stop(ctx)
+	if err := ext.Start(ctx); err != nil {
+		errs := []error{err}
+		if rerr := backup.Restore(); rerr != nil {
+			errs = append(errs, fmt.Errorf("rollback restore confdir failed: %w", rerr))
+		}
+		if rerr := ext.Start(ctx); rerr != nil {
+			errs = append(errs, fmt.Errorf("rollback restart external xray failed: %w", rerr))
+		}
+		return errors.Join(errs...)
+	}
+	return nil
 }
 
 // ScanInbounds returns active inbounds for lossless migration/adoption.

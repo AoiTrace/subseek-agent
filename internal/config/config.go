@@ -43,6 +43,7 @@ type Config struct {
 	TLSInsecureSkipVerify bool     `yaml:"tls_insecure_skip_verify" json:"tls_insecure_skip_verify"`
 	StateFile             string   `yaml:"state_file" json:"state_file"`
 	StatsQueuePath        string   `yaml:"stats_queue_path" json:"stats_queue_path"`
+	StatsBaselinePath     string   `yaml:"stats_baseline_path" json:"stats_baseline_path"`
 	LogLevel              string   `yaml:"log_level" json:"log_level"`
 	LogFile               string   `yaml:"log_file" json:"log_file"`
 }
@@ -119,6 +120,7 @@ func (c *Config) ApplyEnv() {
 	setStr(&c.ForwardEngine, "SUBSEEK_AGENT_FORWARD_ENGINE")
 	setStr(&c.StateFile, "SUBSEEK_AGENT_STATE_FILE")
 	setStr(&c.StatsQueuePath, "SUBSEEK_AGENT_STATS_QUEUE")
+	setStr(&c.StatsBaselinePath, "SUBSEEK_AGENT_STATS_BASELINE")
 	setStr(&c.LogFile, "SUBSEEK_AGENT_LOG_FILE")
 	if v := os.Getenv("SUBSEEK_AGENT_BACKUP_URLS"); v != "" {
 		parts := strings.Split(v, ",")
@@ -145,6 +147,18 @@ func (c *Config) EffectiveStatsQueuePath() string {
 	}
 	if s := strings.TrimSpace(c.StateFile); s != "" {
 		return filepath.Join(filepath.Dir(s), "stats_queue.json")
+	}
+	return ""
+}
+
+// EffectiveStatsBaselinePath returns the configured external Xray stats baseline path,
+// defaulting to external_stats_baseline.json alongside the stats queue when unset.
+func (c *Config) EffectiveStatsBaselinePath() string {
+	if p := strings.TrimSpace(c.StatsBaselinePath); p != "" {
+		return p
+	}
+	if q := c.EffectiveStatsQueuePath(); q != "" {
+		return filepath.Join(filepath.Dir(q), "external_stats_baseline.json")
 	}
 	return ""
 }

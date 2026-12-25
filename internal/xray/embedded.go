@@ -31,6 +31,7 @@ import (
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/anytls"
 	hysteriaaccount "github.com/xtls/xray-core/proxy/hysteria/account"
+	"github.com/xtls/xray-core/proxy/masque"
 	"github.com/xtls/xray-core/proxy/mieru"
 	"github.com/xtls/xray-core/proxy/naive"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
@@ -42,6 +43,11 @@ import (
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/wireguard"
 )
+
+// ErrNeedFullSync indicates an incremental user/inbound operation cannot run
+// in-memory (e.g., dormant/absent inbound or protocol without proxy.UserManager)
+// and master should fall back to a full configuration sync.
+var ErrNeedFullSync = errors.New("need full sync")
 
 var (
 	visionHookOnce       sync.Once
@@ -263,25 +269,42 @@ func (m *EmbeddedManager) userManager(ctx context.Context, tag string) (proxy.Us
 	inst := m.instance
 	m.mu.Unlock()
 	if inst == nil {
-		return nil, errors.New("embedded xray is not running")
+		return nil, fmt.Errorf("%w: embedded xray is not running", ErrNeedFullSync)
 	}
 	ihm, ok := inst.GetFeature(inbound.ManagerType()).(inbound.Manager)
 	if !ok || ihm == nil {
-		return nil, errors.New("inbound manager feature unavailable")
+		return nil, fmt.Errorf("%w: inbound manager feature unavailable", ErrNeedFullSync)
 	}
 	handler, err := ihm.GetHandler(ctx, tag)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: inbound %q unavailable: %v", ErrNeedFullSync, tag, err)
 	}
 	gi, ok := handler.(proxy.GetInbound)
 	if !ok {
-		return nil, fmt.Errorf("inbound %q does not expose GetInbound", tag)
+		return nil, fmt.Errorf("%w: inbound %q does not expose GetInbound", ErrNeedFullSync, tag)
 	}
 	um, ok := gi.GetInbound().(proxy.UserManager)
 	if !ok {
-		return nil, fmt.Errorf("inbound %q does not support UserManager", tag)
+		return nil, fmt.Errorf("%w: inbound %q does not support UserManager", ErrNeedFullSync, tag)
 	}
 	return um, nil
+}
+
+func findMatchingUserEmail(ctx context.Context, um proxy.UserManager, rawEmail string) string {
+	if rawEmail == "" {
+		return ""
+	}
+	if um.GetUser(ctx, rawEmail) != nil {
+		return rawEmail
+	}
+	wantTag, wantBase := wproto.DecodeRuntimeEmail(rawEmail)
+	for _, u := range um.GetUsers(ctx) {
+		gotTag, gotBase := wproto.DecodeRuntimeEmail(u.Email)
+		if gotBase == wantBase && (wantTag == "" || gotTag == "" || wantTag == gotTag) {
+			return u.Email
+		}
+	}
+	return ""
 }
 
 // UpsertUser dynamically adds or replaces a user credential on an active inbound.
@@ -294,8 +317,8 @@ func (m *EmbeddedManager) UpsertUser(ctx context.Context, cred wproto.UserCreden
 	if err != nil {
 		return err
 	}
-	if cred.Email != "" && um.GetUser(ctx, cred.Email) != nil {
-		_ = um.RemoveUser(ctx, cred.Email)
+	if existing := findMatchingUserEmail(ctx, um, cred.Email); existing != "" {
+		_ = um.RemoveUser(ctx, existing)
 	}
 	return um.AddUser(ctx, memUser)
 }
@@ -306,7 +329,11 @@ func (m *EmbeddedManager) RemoveUser(ctx context.Context, tag, email string) err
 	if err != nil {
 		return err
 	}
-	return um.RemoveUser(ctx, email)
+	targetEmail := email
+	if existing := findMatchingUserEmail(ctx, um, email); existing != "" {
+		targetEmail = existing
+	}
+	return um.RemoveUser(ctx, targetEmail)
 }
 
 // ScanInbounds enumerates active inbound handlers and their users without locking hazards.
@@ -612,8 +639,21 @@ func buildUserAccount(cred wproto.UserCredential) (*xserial.TypedMessage, error)
 			return nil, err
 		}
 		return xserial.ToTypedMessage(&ssh.Account{Username: a.Username, Password: a.Password, AuthorizedKeys: a.AuthorizedKeys}), nil
+	case "masque":
+		var a struct {
+			Pass     string `json:"pass"`
+			Password string `json:"password"`
+		}
+		if err := json.Unmarshal(cred.Account, &a); err != nil {
+			return nil, err
+		}
+		pw := a.Pass
+		if pw == "" {
+			pw = a.Password
+		}
+		return xserial.ToTypedMessage(&masque.Account{Password: pw}), nil
 	default:
-		return nil, fmt.Errorf("unsupported dynamic user protocol %q", cred.Protocol)
+		return nil, fmt.Errorf("%w: unsupported dynamic user protocol %q", ErrNeedFullSync, cred.Protocol)
 	}
 }
 

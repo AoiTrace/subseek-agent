@@ -401,6 +401,7 @@ type XrayConfigSyncResultPayload struct {
 	OK           bool   `json:"ok"`
 	Version      int64  `json:"version,omitempty"`
 	ConfigHash   string `json:"config_hash,omitempty"`
+	ActiveMode   string `json:"active_mode,omitempty"`
 	NeedFullSync bool   `json:"need_full_sync,omitempty"`
 	Applied      int    `json:"applied"`
 	Error        string `json:"error,omitempty"`
@@ -665,6 +666,7 @@ func (p ForwardSyncPayload) EffectiveEngine() string {
 type ForwardRuleStatus struct {
 	ID          string `json:"id"`
 	Active      bool   `json:"active"`
+	State       string `json:"state,omitempty"`
 	ActiveConns int64  `json:"active_conns"`
 	BytesUp     int64  `json:"bytes_up"`
 	BytesDown   int64  `json:"bytes_down"`
@@ -727,6 +729,8 @@ type TunnelSyncResultPayload struct {
 	Version          int64    `json:"version,omitempty"`
 	ActiveServers    []string `json:"active_servers"`
 	ConnectedClients []string `json:"connected_clients"`
+	DegradedServers  []string `json:"degraded_servers,omitempty"`
+	DegradedClients  []string `json:"degraded_clients,omitempty"`
 	Error            string   `json:"error,omitempty"`
 }
 

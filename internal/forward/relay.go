@@ -2,6 +2,7 @@ package forward
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net"
@@ -145,6 +146,13 @@ func (ar *activeRelayRule) stop() {
 	ar.wg.Wait()
 }
 
+const defaultDegradedRetryInterval = 2 * time.Second
+
+type degradedRelayRule struct {
+	rule protocol.ForwardRule
+	err  string
+}
+
 // RelayEngine is a pure userspace TCP + UDP forwarding engine with port ranges,
 // byte counters, rate limiting, max_conns caps, sticky IP persistence,
 // multi-hop PROXY Protocol v1/v2 parsing/emission, TOA capability fallback, and UOA.
@@ -154,7 +162,12 @@ type RelayEngine struct {
 	runtimeCtx       context.Context
 	runtimeCancel    context.CancelFunc
 	rules            map[string]*activeRelayRule
+	degraded         map[string]degradedRelayRule
 	pendingDeltas    []protocol.ForwardTrafficDelta
+	recoveryRunning  bool
+	recoveryWG       sync.WaitGroup
+	RetryInterval    time.Duration
+	onBeforeStart    func(protocol.ForwardRule) // tests only
 	ProbeTransparent func() (bool, error)
 }
 
@@ -165,6 +178,8 @@ func NewRelayEngine() *RelayEngine {
 		runtimeCtx:    rctx,
 		runtimeCancel: rcancel,
 		rules:         make(map[string]*activeRelayRule),
+		degraded:      make(map[string]degradedRelayRule),
+		RetryInterval: defaultDegradedRetryInterval,
 	}
 }
 
@@ -282,7 +297,15 @@ func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) erro
 		oldRules[id] = ar
 	}
 	probeFn := e.ProbeTransparent
+	beforeStart := e.onBeforeStart
 	e.mu.Unlock()
+
+	callStart := func(r protocol.ForwardRule) (*activeRelayRule, error) {
+		if beforeStart != nil {
+			beforeStart(r)
+		}
+		return startRelayRule(runtimeCtx, r, probeFn)
+	}
 
 	nextRules := make(map[string]*activeRelayRule, len(desired))
 	toStop := make(map[string]*activeRelayRule)
@@ -323,7 +346,7 @@ func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) erro
 	// Phase A: bind & start all non-conflicting additions before stopping any old rule.
 	startedA := make([]*activeRelayRule, 0, len(nonConflict))
 	for _, r := range nonConflict {
-		ar, err := startRelayRule(runtimeCtx, r, probeFn)
+		ar, err := callStart(r)
 		if err != nil {
 			for _, s := range startedA {
 				s.stop()
@@ -351,7 +374,7 @@ func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) erro
 
 		startedB := make([]*activeRelayRule, 0, len(conflict))
 		for _, r := range conflict {
-			ar, err := startRelayRule(runtimeCtx, r, probeFn)
+			ar, err := callStart(r)
 			if err != nil {
 				for _, s := range startedB {
 					s.stop()
@@ -360,6 +383,9 @@ func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) erro
 					s.stop()
 				}
 				// Restore previously running conflicting rules from their original specs.
+				// If rollback also fails, retain the rule in degraded state for auto-recovery.
+				allErrs := []error{err}
+				needRecovery := false
 				e.mu.Lock()
 				if len(drained) > 0 {
 					e.pendingDeltas = append(e.pendingDeltas, drained...)
@@ -367,12 +393,19 @@ func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) erro
 				for _, old := range stoppedB {
 					if restored, rerr := startRelayRule(runtimeCtx, old.rule, probeFn); rerr == nil {
 						e.rules[old.rule.ID] = restored
+						delete(e.degraded, old.rule.ID)
 					} else {
 						delete(e.rules, old.rule.ID)
+						e.degraded[old.rule.ID] = degradedRelayRule{rule: old.rule, err: rerr.Error()}
+						allErrs = append(allErrs, fmt.Errorf("rollback rule %s: %w", old.rule.ID, rerr))
+						needRecovery = true
 					}
 				}
+				if needRecovery {
+					e.ensureRecoveryLoopLocked(runtimeCtx)
+				}
 				e.mu.Unlock()
-				return err
+				return errors.Join(allErrs...)
 			}
 			startedB = append(startedB, ar)
 			nextRules[r.ID] = ar
@@ -394,6 +427,15 @@ func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) erro
 		e.pendingDeltas = append(e.pendingDeltas, drained...)
 	}
 	e.rules = nextRules
+	for id := range e.degraded {
+		if _, active := nextRules[id]; active {
+			delete(e.degraded, id)
+			continue
+		}
+		if _, stillDesired := desired[id]; !stillDesired {
+			delete(e.degraded, id)
+		}
+	}
 	e.mu.Unlock()
 	return nil
 }
@@ -745,15 +787,99 @@ func (e *RelayEngine) DeltaAndReset() []protocol.ForwardTrafficDelta {
 	return out
 }
 
+func (e *RelayEngine) retryInterval() time.Duration {
+	if e.RetryInterval > 0 {
+		return e.RetryInterval
+	}
+	return defaultDegradedRetryInterval
+}
+
+func (e *RelayEngine) ensureRecoveryLoopLocked(runtimeCtx context.Context) {
+	if e.recoveryRunning || runtimeCtx == nil {
+		return
+	}
+	e.recoveryRunning = true
+	interval := e.retryInterval()
+	e.recoveryWG.Add(1)
+	go func() {
+		defer e.recoveryWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runtimeCtx.Done():
+				e.mu.Lock()
+				e.recoveryRunning = false
+				e.mu.Unlock()
+				return
+			case <-ticker.C:
+				e.recoverDegraded()
+				e.mu.Lock()
+				if len(e.degraded) == 0 {
+					e.recoveryRunning = false
+					e.mu.Unlock()
+					return
+				}
+				e.mu.Unlock()
+			}
+		}
+	}()
+}
+
+// recoverDegraded attempts to restart any degraded rules whose rollback bind failed.
+func (e *RelayEngine) recoverDegraded() {
+	if !e.syncMu.TryLock() {
+		return
+	}
+	defer e.syncMu.Unlock()
+
+	e.mu.Lock()
+	if len(e.degraded) == 0 || e.runtimeCtx == nil || e.runtimeCtx.Err() != nil {
+		e.mu.Unlock()
+		return
+	}
+	snapshot := make([]degradedRelayRule, 0, len(e.degraded))
+	for _, d := range e.degraded {
+		snapshot = append(snapshot, d)
+	}
+	runtimeCtx := e.runtimeCtx
+	probeFn := e.ProbeTransparent
+	e.mu.Unlock()
+
+	for _, d := range snapshot {
+		restored, err := startRelayRule(runtimeCtx, d.rule, probeFn)
+		if err != nil {
+			e.mu.Lock()
+			if cur, ok := e.degraded[d.rule.ID]; ok {
+				cur.err = err.Error()
+				e.degraded[d.rule.ID] = cur
+			}
+			e.mu.Unlock()
+			continue
+		}
+		e.mu.Lock()
+		if _, stillDegraded := e.degraded[d.rule.ID]; stillDegraded && e.runtimeCtx == runtimeCtx {
+			e.rules[d.rule.ID] = restored
+			delete(e.degraded, d.rule.ID)
+			e.mu.Unlock()
+		} else {
+			e.mu.Unlock()
+			restored.stop()
+		}
+	}
+}
+
 func (e *RelayEngine) Status() []protocol.ForwardRuleStatus {
+	e.recoverDegraded()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	out := make([]protocol.ForwardRuleStatus, 0, len(e.rules))
+	out := make([]protocol.ForwardRuleStatus, 0, len(e.rules)+len(e.degraded))
 	for _, ar := range e.rules {
 		errStr, _ := ar.errMsg.Load().(string)
 		out = append(out, protocol.ForwardRuleStatus{
 			ID:          ar.rule.ID,
 			Active:      true,
+			State:       "active",
 			ActiveConns: ar.activeConns.Load(),
 			BytesUp:     ar.bytesUp.Load(),
 			BytesDown:   ar.bytesDown.Load(),
@@ -762,22 +888,36 @@ func (e *RelayEngine) Status() []protocol.ForwardRuleStatus {
 			Error:       errStr,
 		})
 	}
+	for _, d := range e.degraded {
+		out = append(out, protocol.ForwardRuleStatus{
+			ID:     d.rule.ID,
+			Active: false,
+			State:  "degraded",
+			Note:   "degraded: pending_retry",
+			Error:  d.err,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
 func (e *RelayEngine) Close() error {
 	e.syncMu.Lock()
-	defer e.syncMu.Unlock()
 	e.mu.Lock()
 	rules := e.rules
 	cancel := e.runtimeCancel
 	e.rules = make(map[string]*activeRelayRule)
+	e.degraded = make(map[string]degradedRelayRule)
 	e.runtimeCtx = nil
 	e.runtimeCancel = nil
 	e.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	e.syncMu.Unlock()
+	e.recoveryWG.Wait()
 	for _, ar := range rules {
 		ar.stop()
 	}

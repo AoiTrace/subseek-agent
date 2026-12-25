@@ -92,9 +92,10 @@ func TestWSStatsReportAckAndReconnectRedelivery(t *testing.T) {
 		ConfigHashFn:      func() string { return "cfg-sha-abc" },
 		StatsProvider: func() *protocol.StatsReportPayload {
 			if statsCalls.Add(1) == 1 {
+				now := time.Now().UTC().Unix()
 				return &protocol.StatsReportPayload{
-					WindowStart: 100,
-					WindowEnd:   115,
+					WindowStart: now - 15,
+					WindowEnd:   now,
 					UserDeltas:  []protocol.UserTrafficDelta{{Email: "alice", UpBytes: 512, DownBytes: 1024}},
 				}
 			}
@@ -211,9 +212,10 @@ func TestHTTPStatsReportRetryPreservesReportID(t *testing.T) {
 		StatsInterval:     40 * time.Millisecond,
 		StatsProvider: func() *protocol.StatsReportPayload {
 			if statsCalls.Add(1) == 1 {
+				now := time.Now().UTC().Unix()
 				return &protocol.StatsReportPayload{
-					WindowStart: 200,
-					WindowEnd:   215,
+					WindowStart: now - 15,
+					WindowEnd:   now,
 					UserDeltas:  []protocol.UserTrafficDelta{{Email: "bob", UpBytes: 2048}},
 				}
 			}
@@ -269,9 +271,10 @@ func TestStatsQueuePersistenceToDisk(t *testing.T) {
 		MasterURL:      srv.URL,
 		StatsQueuePath: qPath,
 		StatsProvider: func() *protocol.StatsReportPayload {
+			now := time.Now().UTC().Unix()
 			return &protocol.StatsReportPayload{
-				WindowStart: 10,
-				WindowEnd:   20,
+				WindowStart: now - 10,
+				WindowEnd:   now,
 				UserDeltas:  []protocol.UserTrafficDelta{{Email: "persist", UpBytes: 999}},
 			}
 		},

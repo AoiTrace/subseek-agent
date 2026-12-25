@@ -2,10 +2,13 @@ package xray
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	wproto "github.com/AoiTrace/subseek-agent/internal/protocol"
@@ -84,6 +87,243 @@ func (e *ExternalManager) Start(ctx context.Context) error {
 func (e *ExternalManager) IsRunning(ctx context.Context) bool {
 	out, err := e.runner()(ctx, "systemctl", "is-active", e.ServiceName)
 	return err == nil && strings.TrimSpace(string(out)) == "active"
+}
+
+// ConfBackup snapshots regular files in an external Xray confdir for rollback.
+type ConfBackup struct {
+	dir     string
+	existed bool
+	files   map[string][]byte
+}
+
+// BackupConfDir captures all existing regular files directly inside e.ConfDir.
+func (e *ExternalManager) BackupConfDir() (*ConfBackup, error) {
+	if e.ConfDir == "" {
+		return nil, fmt.Errorf("external xray confdir is empty")
+	}
+	bk := &ConfBackup{
+		dir:   e.ConfDir,
+		files: make(map[string][]byte),
+	}
+	entries, err := os.ReadDir(e.ConfDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return bk, nil
+		}
+		return nil, fmt.Errorf("read confdir %s for backup: %w", e.ConfDir, err)
+	}
+	bk.existed = true
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		p := filepath.Join(e.ConfDir, ent.Name())
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("backup %s: %w", p, err)
+		}
+		bk.files[ent.Name()] = data
+	}
+	return bk, nil
+}
+
+// Restore restores backed-up files and removes any newly added regular files.
+func (b *ConfBackup) Restore() error {
+	if b == nil || b.dir == "" {
+		return nil
+	}
+	if !b.existed {
+		dst := filepath.Join(b.dir, "00-subseek.json")
+		if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(b.dir, 0o755); err != nil {
+		return err
+	}
+	var firstErr error
+	entries, err := os.ReadDir(b.dir)
+	if err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			if _, ok := b.files[ent.Name()]; !ok {
+				if rerr := os.Remove(filepath.Join(b.dir, ent.Name())); rerr != nil && !os.IsNotExist(rerr) && firstErr == nil {
+					firstErr = rerr
+				}
+			}
+		}
+	}
+	for name, data := range b.files {
+		dst := filepath.Join(b.dir, name)
+		tmp := dst + ".restore.tmp"
+		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			_ = os.Remove(tmp)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// ValidateConfig runs `xray -test -config <cfgPath>` when BinaryPath exists on disk.
+func (e *ExternalManager) ValidateConfig(ctx context.Context, cfgPath string) error {
+	if e.BinaryPath == "" {
+		return nil
+	}
+	info, err := os.Stat(e.BinaryPath)
+	if err != nil || info.IsDir() {
+		return nil
+	}
+	out, err := e.runner()(ctx, e.BinaryPath, "-test", "-config", cfgPath)
+	if err != nil {
+		return fmt.Errorf("xray -test -config %s failed: %w (%s)", cfgPath, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// EnsureExternalAPIConfig guarantees that an external Xray config exposes HandlerService and
+// StatsService over gRPC on e.APIAddr when neither rawCfg nor any sibling JSON file in e.ConfDir
+// already defines an "api" block. This prevents silent loss of external billing and user revocation.
+func (e *ExternalManager) EnsureExternalAPIConfig(rawCfg []byte) ([]byte, error) {
+	if e == nil || strings.TrimSpace(e.APIAddr) == "" || len(rawCfg) == 0 {
+		return rawCfg, nil
+	}
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(e.APIAddr))
+	if err != nil {
+		return rawCfg, fmt.Errorf("invalid xray_api_addr %q: %w", e.APIAddr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return rawCfg, fmt.Errorf("invalid xray_api_addr port %q", portStr)
+	}
+	if port == 0 {
+		return rawCfg, nil
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(rawCfg, &doc); err != nil {
+		return rawCfg, nil
+	}
+	if _, hasAPI := doc["api"]; hasAPI {
+		return rawCfg, nil
+	}
+	if confDirHasExternalAPI(e.ConfDir, port) {
+		return rawCfg, nil
+	}
+
+	const apiTag = "subseek-api"
+	const apiInTag = "subseek-api-in"
+	doc["api"] = map[string]any{
+		"tag":      apiTag,
+		"services": []string{"HandlerService", "StatsService"},
+	}
+	if _, hasStats := doc["stats"]; !hasStats {
+		doc["stats"] = map[string]any{}
+	}
+
+	inbounds, _ := doc["inbounds"].([]any)
+	hasInbound := false
+	for _, rawInb := range inbounds {
+		if m, ok := rawInb.(map[string]any); ok {
+			if tag, _ := m["tag"].(string); tag == apiInTag {
+				hasInbound = true
+				break
+			}
+			if p, ok := m["port"].(float64); ok && int(p) == port {
+				hasInbound = true
+				break
+			}
+		}
+	}
+	if !hasInbound {
+		inbounds = append(inbounds, map[string]any{
+			"tag":      apiInTag,
+			"listen":   host,
+			"port":     port,
+			"protocol": "dokodemo-door",
+			"settings": map[string]any{"address": host},
+		})
+		doc["inbounds"] = inbounds
+	}
+
+	routing, _ := doc["routing"].(map[string]any)
+	if routing == nil {
+		routing = map[string]any{"domainStrategy": "AsIs"}
+	}
+	rules, _ := routing["rules"].([]any)
+	hasRule := false
+	for _, rawRule := range rules {
+		if m, ok := rawRule.(map[string]any); ok {
+			if ob, _ := m["outboundTag"].(string); ob == apiTag {
+				hasRule = true
+				break
+			}
+		}
+	}
+	if !hasRule {
+		rules = append([]any{map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{apiInTag},
+			"outboundTag": apiTag,
+		}}, rules...)
+		routing["rules"] = rules
+	}
+	doc["routing"] = routing
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return rawCfg, err
+	}
+	return out, nil
+}
+
+func confDirHasExternalAPI(confDir string, apiPort int) bool {
+	if strings.TrimSpace(confDir) == "" {
+		return false
+	}
+	entries, err := os.ReadDir(confDir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || ent.Name() == "00-subseek.json" || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(confDir, ent.Name()))
+		if err != nil {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal(data, &doc) != nil {
+			continue
+		}
+		if _, ok := doc["api"]; ok {
+			return true
+		}
+		if inbs, ok := doc["inbounds"].([]any); ok {
+			for _, rawInb := range inbs {
+				if m, ok := rawInb.(map[string]any); ok {
+					if p, ok := m["port"].(float64); ok && int(p) == apiPort {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // WriteConfigAtomic writes rawJSON into confdir/00-subseek.json atomically.
@@ -184,8 +424,7 @@ func (e *ExternalManager) RemoveUser(ctx context.Context, tag, email string) err
 	return err
 }
 
-// QueryUserStats calls StatsService.QueryStats and returns uplink/downlink totals by email.
-func (e *ExternalManager) QueryUserStats(ctx context.Context, reset bool) (map[string][2]int64, error) {
+func (e *ExternalManager) queryTrafficStats(ctx context.Context, pattern string, reset bool) (map[string][2]int64, error) {
 	conn, err := e.dialGRPC()
 	if err != nil {
 		return nil, err
@@ -194,7 +433,7 @@ func (e *ExternalManager) QueryUserStats(ctx context.Context, reset bool) (map[s
 
 	sc := statscmd.NewStatsServiceClient(conn)
 	resp, err := sc.QueryStats(ctx, &statscmd.QueryStatsRequest{
-		Pattern: "user>>>",
+		Pattern: pattern,
 		Reset_:  reset,
 	})
 	if err != nil {
@@ -217,37 +456,19 @@ func (e *ExternalManager) QueryUserStats(ctx context.Context, reset bool) (map[s
 	return result, nil
 }
 
+// QueryUserStats calls StatsService.QueryStats and returns uplink/downlink totals by raw email key.
+func (e *ExternalManager) QueryUserStats(ctx context.Context, reset bool) (map[string][2]int64, error) {
+	return e.queryTrafficStats(ctx, "user>>>", reset)
+}
+
 // QueryInboundStats calls StatsService.QueryStats for inbound>>> counters.
 func (e *ExternalManager) QueryInboundStats(ctx context.Context, reset bool) (map[string][2]int64, error) {
-	conn, err := e.dialGRPC()
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
+	return e.queryTrafficStats(ctx, "inbound>>>", reset)
+}
 
-	sc := statscmd.NewStatsServiceClient(conn)
-	resp, err := sc.QueryStats(ctx, &statscmd.QueryStatsRequest{
-		Pattern: "inbound>>>",
-		Reset_:  reset,
-	})
-	if err != nil {
-		return nil, err
-	}
-	result := make(map[string][2]int64)
-	for _, s := range resp.Stat {
-		parts := strings.Split(s.Name, ">>>")
-		if len(parts) != 4 || parts[2] != "traffic" {
-			continue
-		}
-		cur := result[parts[1]]
-		if parts[3] == "uplink" {
-			cur[0] = s.Value
-		} else if parts[3] == "downlink" {
-			cur[1] = s.Value
-		}
-		result[parts[1]] = cur
-	}
-	return result, nil
+// QueryOutboundStats calls StatsService.QueryStats for outbound>>> counters.
+func (e *ExternalManager) QueryOutboundStats(ctx context.Context, reset bool) (map[string][2]int64, error) {
+	return e.queryTrafficStats(ctx, "outbound>>>", reset)
 }
 
 // QueryOnlineIPs calls StatsService.GetAllOnlineUsers and GetStatsOnlineIpList,

@@ -114,9 +114,16 @@ func (m *Manager) Sync(_ context.Context, req protocol.ForwardSyncPayload) proto
 	if lastErr != nil {
 		errStr = lastErr.Error()
 	}
+	var rulesStatus []protocol.ForwardRuleStatus
+	if m.Relay != nil {
+		rulesStatus = m.Relay.Status()
+	}
 	return protocol.ForwardStatusPayload{
-		OK:    false,
-		Error: errStr,
+		OK:        false,
+		Version:   req.Version,
+		RuleBytes: aggregateRuleBytes(rulesStatus),
+		Rules:     rulesStatus,
+		Error:     errStr,
 	}
 }
 

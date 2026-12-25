@@ -12,13 +12,10 @@ import (
 	"github.com/AoiTrace/subseek-agent/internal/protocol"
 )
 
-// SplitCompositeEmail splits a composite "<inboundTag>::<baseEmail>" identifier.
-// When "::" is absent or appears at index 0, it returns ("", strings.TrimSpace(raw)).
+// SplitCompositeEmail decodes a colon-free runtime email ("<tag>~~<email>" or
+// "~0.<email>") or legacy "<inboundTag>::<baseEmail>" identifier.
 func SplitCompositeEmail(raw string) (inboundTag, baseEmail string) {
-	if idx := strings.Index(raw, "::"); idx > 0 {
-		return strings.TrimSpace(raw[:idx]), strings.TrimSpace(raw[idx+2:])
-	}
-	return "", strings.TrimSpace(raw)
+	return protocol.DecodeRuntimeEmail(raw)
 }
 
 func resolveEmailAndTag(rawEmail, explicitTag string) (inboundTag, baseEmail string) {
