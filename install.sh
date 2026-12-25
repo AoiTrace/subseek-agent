@@ -2,12 +2,12 @@
 set -euo pipefail
 
 REPO="${SUBSEEK_AGENT_REPO:-AoiTrace/subseek-agent}"
-BIN_PATH="/usr/local/bin/subseek-agent"
-CFG_DIR="/etc/subseek-agent"
+BIN_PATH="${SUBSEEK_AGENT_BIN_PATH:-/usr/local/bin/subseek-agent}"
+CFG_DIR="${SUBSEEK_AGENT_CFG_DIR:-/etc/subseek-agent}"
 CFG_PATH="${CFG_DIR}/agent.yaml"
-DATA_DIR="/var/lib/subseek-agent"
+DATA_DIR="${SUBSEEK_AGENT_DATA_DIR:-/var/lib/subseek-agent}"
 SERVICE_NAME="subseek-agent"
-UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+UNIT_PATH="${SUBSEEK_AGENT_UNIT_PATH:-/etc/systemd/system/${SERVICE_NAME}.service}"
 
 ACTION="install"
 VERSION="latest"
@@ -17,7 +17,7 @@ TOKEN=""
 SECRET=""
 ROLE="full"
 MODE="ws"
-XRAY_MODE="embedded"
+XRAY_MODE=""
 SERVER_ID=""
 
 usage() {
@@ -33,7 +33,7 @@ Options:
   --server-id <id>       Optional server ID
   --role <role>          full | monitor_only | lite_landing (default: full)
   --mode <mode>          ws | http | pull (default: ws)
-  --xray-mode <mode>     embedded | external (default: embedded)
+  --xray-mode <mode>     embedded | external | disabled (default: embedded for full, disabled otherwise)
   -h, --help             Show this help message
 EOF
 }
@@ -236,7 +236,17 @@ done
 
 validate_enum "role" "${ROLE}" full monitor_only lite_landing
 validate_enum "mode" "${MODE}" ws http pull
-validate_enum "xray-mode" "${XRAY_MODE}" embedded external
+if [[ -z "${XRAY_MODE}" ]]; then
+  if [[ "${ROLE}" == "monitor_only" || "${ROLE}" == "lite_landing" ]]; then
+    XRAY_MODE="disabled"
+  else
+    XRAY_MODE="embedded"
+  fi
+fi
+validate_enum "xray-mode" "${XRAY_MODE}" embedded external disabled
+if [[ "${ROLE}" == "monitor_only" || "${ROLE}" == "lite_landing" ]]; then
+  XRAY_MODE="disabled"
+fi
 if [[ -n "${SERVER_ID}" && ! "${SERVER_ID}" =~ ^[0-9]+$ ]]; then
   echo "Error: --server-id must be a positive integer" >&2
   exit 1

@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,8 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	wproto "github.com/AoiTrace/subseek-agent/internal/protocol"
 	proxymancmd "github.com/xtls/xray-core/app/proxyman/command"
@@ -32,11 +36,34 @@ func defaultCmdRunner(ctx context.Context, name string, args ...string) ([]byte,
 // ExternalManager manages an external Xray process/systemd service, confdir JSON files,
 // and gRPC HandlerService/StatsService calls.
 type ExternalManager struct {
-	ServiceName string
-	BinaryPath  string
-	ConfDir     string
-	APIAddr     string
-	RunCmd      CmdRunner
+	mu              sync.RWMutex
+	ServiceName     string
+	BinaryPath      string
+	ConfDir         string
+	APIAddr         string
+	RunCmd          CmdRunner
+	InstanceEpochFn func(ctx context.Context) string
+	cachedVersion   string
+}
+
+// GetConfDir returns the configured external Xray confdir in a race-free way.
+func (e *ExternalManager) GetConfDir() string {
+	if e == nil {
+		return ""
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.ConfDir
+}
+
+// SetConfDir updates the configured external Xray confdir in a race-free way.
+func (e *ExternalManager) SetConfDir(dir string) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.ConfDir = dir
+	e.mu.Unlock()
 }
 
 // NewExternalManager builds an ExternalManager with safe defaults.
@@ -63,8 +90,89 @@ func (e *ExternalManager) runner() CmdRunner {
 	return defaultCmdRunner
 }
 
+func isValidXrayVersionToken(ver string) bool {
+	if ver == "" || ver[0] < '0' || ver[0] > '9' {
+		return false
+	}
+	for i := 0; i < len(ver); i++ {
+		c := ver[i]
+		if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func parseExternalXrayVersion(out []byte) string {
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "Xray ") {
+			return ""
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return ""
+		}
+		if isValidXrayVersionToken(fields[1]) {
+			return fields[1]
+		}
+		return ""
+	}
+	return ""
+}
+
+// RuntimeVersion resolves and caches the external Xray runtime version.
+// Failed or invalid lookups return "external-xray" without caching.
+func (e *ExternalManager) RuntimeVersion(ctx context.Context) string {
+	const fallback = "external-xray"
+	if e == nil {
+		return fallback
+	}
+	e.mu.RLock()
+	cached := e.cachedVersion
+	bin := strings.TrimSpace(e.BinaryPath)
+	e.mu.RUnlock()
+	if cached != "" {
+		return cached
+	}
+	if bin == "" {
+		bin = "xray"
+	}
+	verCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := e.runner()(verCtx, bin, "version")
+	if err != nil {
+		return fallback
+	}
+	ver := parseExternalXrayVersion(out)
+	if ver == "" {
+		return fallback
+	}
+	full := fallback + "/" + ver
+	e.mu.Lock()
+	e.cachedVersion = full
+	e.mu.Unlock()
+	return full
+}
+
+// InvalidateVersionCache clears any cached external Xray version string so the
+// next RuntimeVersion lookup re-queries the binary.
+func (e *ExternalManager) InvalidateVersionCache() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.cachedVersion = ""
+	e.mu.Unlock()
+}
+
 // Stop stops the external Xray systemd service (or falls back to pkill binary name safely).
 func (e *ExternalManager) Stop(ctx context.Context) error {
+	defer e.InvalidateVersionCache()
 	if _, err := e.runner()(ctx, "systemctl", "stop", e.ServiceName); err == nil {
 		return nil
 	}
@@ -76,6 +184,7 @@ func (e *ExternalManager) Stop(ctx context.Context) error {
 
 // Start starts the external Xray systemd service.
 func (e *ExternalManager) Start(ctx context.Context) error {
+	defer e.InvalidateVersionCache()
 	out, err := e.runner()(ctx, "systemctl", "start", e.ServiceName)
 	if err != nil {
 		return fmt.Errorf("systemctl start %s: %w (%s)", e.ServiceName, err, strings.TrimSpace(string(out)))
@@ -89,6 +198,119 @@ func (e *ExternalManager) IsRunning(ctx context.Context) bool {
 	return err == nil && strings.TrimSpace(string(out)) == "active"
 }
 
+const (
+	mainConfigFileName  = "00-subseek.json"
+	overrideAPIFileName = "zz-subseek-api.json"
+)
+
+func matchProcCandidate(wantBin, exeLink string, exeErr error, comm string, cmdline []byte) bool {
+	wantBin = strings.TrimSpace(wantBin)
+	wantBase := ""
+	if wantBin != "" {
+		wantBase = filepath.Base(wantBin)
+	}
+	if exeErr == nil {
+		cleanedExe := strings.TrimSuffix(strings.TrimSpace(exeLink), " (deleted)")
+		if cleanedExe != "" {
+			if wantBin != "" && (cleanedExe == wantBin || filepath.Base(cleanedExe) == wantBase) {
+				return true
+			}
+			if wantBin == "" && filepath.Base(cleanedExe) == "xray" {
+				return true
+			}
+		}
+	}
+	trimmedComm := strings.TrimSpace(comm)
+	if trimmedComm != "" {
+		if (wantBase != "" && trimmedComm == wantBase) || trimmedComm == "xray" {
+			return true
+		}
+	}
+	if len(cmdline) > 0 {
+		argv0 := cmdline
+		if nul := bytes.IndexByte(cmdline, 0); nul >= 0 {
+			argv0 = cmdline[:nul]
+		}
+		arg0Base := filepath.Base(strings.TrimSpace(string(argv0)))
+		if arg0Base != "" && arg0Base != "." && arg0Base != string(filepath.Separator) {
+			if (wantBase != "" && arg0Base == wantBase) || arg0Base == "xray" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// QueryInstanceEpoch returns a stable process instance identity ("<pid>:<starttime>")
+// for the running external Xray process so restarts are detected even when counters
+// surpass the previous baseline within the first sampling window.
+func (e *ExternalManager) QueryInstanceEpoch(ctx context.Context) string {
+	if e == nil {
+		return ""
+	}
+	if e.InstanceEpochFn != nil {
+		return strings.TrimSpace(e.InstanceEpochFn(ctx))
+	}
+	if out, err := e.runner()(ctx, "systemctl", "show", "--property=MainPID", "--value", e.ServiceName); err == nil {
+		if pid, perr := strconv.Atoi(strings.TrimSpace(string(out))); perr == nil && pid > 0 {
+			if epoch := procPIDEpoch(pid); epoch != "" {
+				return epoch
+			}
+		}
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return ""
+	}
+	wantBin := strings.TrimSpace(e.BinaryPath)
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		pid, perr := strconv.Atoi(ent.Name())
+		if perr != nil || pid <= 0 {
+			continue
+		}
+		procDir := filepath.Join("/proc", ent.Name())
+		exeLink, exeErr := os.Readlink(filepath.Join(procDir, "exe"))
+		commBytes, _ := os.ReadFile(filepath.Join(procDir, "comm"))
+		cmdlineBytes, _ := os.ReadFile(filepath.Join(procDir, "cmdline"))
+		if matchProcCandidate(wantBin, exeLink, exeErr, string(commBytes), cmdlineBytes) {
+			if epoch := procPIDEpoch(pid); epoch != "" {
+				return epoch
+			}
+		}
+	}
+	return ""
+}
+
+func procPIDEpoch(pid int) string {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return ""
+	}
+	start, ok := parseProcStatStarttime(data)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%d:%s", pid, start)
+}
+
+// parseProcStatStarttime extracts field 22 (starttime) from Linux /proc/<pid>/stat.
+func parseProcStatStarttime(data []byte) (string, bool) {
+	s := string(data)
+	closeIdx := strings.LastIndexByte(s, ')')
+	if closeIdx < 0 || closeIdx+1 >= len(s) {
+		return "", false
+	}
+	fields := strings.Fields(s[closeIdx+1:])
+	// Field 3 (state) is index 0 after ')'; field 22 (starttime) is index 19.
+	if len(fields) <= 19 || fields[19] == "" {
+		return "", false
+	}
+	return fields[19], true
+}
+
 // ConfBackup snapshots regular files in an external Xray confdir for rollback.
 type ConfBackup struct {
 	dir     string
@@ -96,28 +318,29 @@ type ConfBackup struct {
 	files   map[string][]byte
 }
 
-// BackupConfDir captures all existing regular files directly inside e.ConfDir.
+// BackupConfDir captures all existing regular files directly inside e.GetConfDir().
 func (e *ExternalManager) BackupConfDir() (*ConfBackup, error) {
-	if e.ConfDir == "" {
+	confDir := e.GetConfDir()
+	if confDir == "" {
 		return nil, fmt.Errorf("external xray confdir is empty")
 	}
 	bk := &ConfBackup{
-		dir:   e.ConfDir,
+		dir:   confDir,
 		files: make(map[string][]byte),
 	}
-	entries, err := os.ReadDir(e.ConfDir)
+	entries, err := os.ReadDir(confDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return bk, nil
 		}
-		return nil, fmt.Errorf("read confdir %s for backup: %w", e.ConfDir, err)
+		return nil, fmt.Errorf("read confdir %s for backup: %w", confDir, err)
 	}
 	bk.existed = true
 	for _, ent := range entries {
 		if ent.IsDir() {
 			continue
 		}
-		p := filepath.Join(e.ConfDir, ent.Name())
+		p := filepath.Join(confDir, ent.Name())
 		data, err := os.ReadFile(p)
 		if err != nil {
 			return nil, fmt.Errorf("backup %s: %w", p, err)
@@ -133,11 +356,14 @@ func (b *ConfBackup) Restore() error {
 		return nil
 	}
 	if !b.existed {
-		dst := filepath.Join(b.dir, "00-subseek.json")
-		if err := os.Remove(dst); err != nil && !os.IsNotExist(err) {
-			return err
+		var firstErr error
+		for _, fn := range []string{mainConfigFileName, overrideAPIFileName} {
+			dst := filepath.Join(b.dir, fn)
+			if err := os.Remove(dst); err != nil && !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
 		}
-		return nil
+		return firstErr
 	}
 	if err := os.MkdirAll(b.dir, 0o755); err != nil {
 		return err
@@ -175,13 +401,21 @@ func (b *ConfBackup) Restore() error {
 	return firstErr
 }
 
-// ValidateConfig runs `xray -test -config <cfgPath>` when BinaryPath exists on disk.
+// ValidateConfig runs `xray -test -confdir <confDir>` when ConfDir is configured,
+// falling back to `xray -test -config <cfgPath>` for single-file configs, when BinaryPath exists on disk.
 func (e *ExternalManager) ValidateConfig(ctx context.Context, cfgPath string) error {
 	if e.BinaryPath == "" {
 		return nil
 	}
 	info, err := os.Stat(e.BinaryPath)
 	if err != nil || info.IsDir() {
+		return nil
+	}
+	if confDir := e.GetConfDir(); confDir != "" {
+		out, err := e.runner()(ctx, e.BinaryPath, "-test", "-confdir", confDir)
+		if err != nil {
+			return fmt.Errorf("xray -test -confdir %s failed: %w (%s)", confDir, err, strings.TrimSpace(string(out)))
+		}
 		return nil
 	}
 	out, err := e.runner()(ctx, e.BinaryPath, "-test", "-config", cfgPath)
@@ -191,23 +425,34 @@ func (e *ExternalManager) ValidateConfig(ctx context.Context, cfgPath string) er
 	return nil
 }
 
-// EnsureExternalAPIConfig guarantees that an external Xray config exposes HandlerService and
-// StatsService over gRPC on e.APIAddr when neither rawCfg nor any sibling JSON file in e.ConfDir
-// already defines an "api" block. This prevents silent loss of external billing and user revocation.
+// EnsureExternalAPIConfig guarantees that an external Xray config (together with any
+// sibling JSON files in e.GetConfDir()) exposes both HandlerService and StatsService over gRPC
+// on e.APIAddr, along with stats, dokodemo-door API inbound, and routing rule.
+// Existing api.tag and extra services (e.g. ReflectionService, LoggerService) are preserved.
 func (e *ExternalManager) EnsureExternalAPIConfig(rawCfg []byte) ([]byte, error) {
+	mainCfg, _, err := e.EnsureExternalAPIConfigWithOverride(rawCfg)
+	return mainCfg, err
+}
+
+// EnsureExternalAPIConfigWithOverride works like EnsureExternalAPIConfig and additionally
+// returns an atomic override payload for zz-subseek-api.json whenever a sibling JSON file
+// sorting lexically after 00-subseek.json defines an incomplete/tag-divergent top-level "api"
+// block or defines a top-level "routing" block that would replace 00-subseek.json's routing
+// under Xray's conf.Config.Override semantics.
+func (e *ExternalManager) EnsureExternalAPIConfigWithOverride(rawCfg []byte) ([]byte, []byte, error) {
 	if e == nil || strings.TrimSpace(e.APIAddr) == "" || len(rawCfg) == 0 {
-		return rawCfg, nil
+		return rawCfg, nil, nil
 	}
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(e.APIAddr))
 	if err != nil {
-		return rawCfg, fmt.Errorf("invalid xray_api_addr %q: %w", e.APIAddr, err)
+		return rawCfg, nil, fmt.Errorf("invalid xray_api_addr %q: %w", e.APIAddr, err)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 0 || port > 65535 {
-		return rawCfg, fmt.Errorf("invalid xray_api_addr port %q", portStr)
+		return rawCfg, nil, fmt.Errorf("invalid xray_api_addr port %q", portStr)
 	}
 	if port == 0 {
-		return rawCfg, nil
+		return rawCfg, nil, nil
 	}
 	if host == "" {
 		host = "127.0.0.1"
@@ -215,40 +460,129 @@ func (e *ExternalManager) EnsureExternalAPIConfig(rawCfg []byte) ([]byte, error)
 
 	var doc map[string]any
 	if err := json.Unmarshal(rawCfg, &doc); err != nil {
-		return rawCfg, nil
-	}
-	if _, hasAPI := doc["api"]; hasAPI {
-		return rawCfg, nil
-	}
-	if confDirHasExternalAPI(e.ConfDir, port) {
-		return rawCfg, nil
+		return rawCfg, nil, nil
 	}
 
-	const apiTag = "subseek-api"
+	sib := scanConfDirAPI(e.GetConfDir(), port)
+	const defaultAPITag = "subseek-api"
 	const apiInTag = "subseek-api-in"
-	doc["api"] = map[string]any{
-		"tag":      apiTag,
-		"services": []string{"HandlerService", "StatsService"},
-	}
-	if _, hasStats := doc["stats"]; !hasStats {
-		doc["stats"] = map[string]any{}
+
+	apiDoc, docHasAPI := doc["api"].(map[string]any)
+	docAPITag := ""
+	if docHasAPI {
+		docAPITag, _ = apiDoc["tag"].(string)
+		docAPITag = strings.TrimSpace(docAPITag)
 	}
 
-	inbounds, _ := doc["inbounds"].([]any)
-	hasInbound := false
-	for _, rawInb := range inbounds {
-		if m, ok := rawInb.(map[string]any); ok {
-			if tag, _ := m["tag"].(string); tag == apiInTag {
-				hasInbound = true
-				break
-			}
-			if p, ok := m["port"].(float64); ok && int(p) == port {
-				hasInbound = true
-				break
+	apiTag := defaultAPITag
+	if sib.hasLaterAPI && sib.lastLaterAPITag != "" {
+		apiTag = sib.lastLaterAPITag
+	} else if docAPITag != "" {
+		apiTag = docAPITag
+	} else if sib.hasAPI && sib.apiTag != "" {
+		apiTag = sib.apiTag
+	}
+
+	mergedServices := make([]string, 0, 4)
+	seenSvc := make(map[string]bool)
+	addSvc := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seenSvc[s] {
+			return
+		}
+		seenSvc[s] = true
+		mergedServices = append(mergedServices, s)
+	}
+	if docHasAPI {
+		if list, ok := apiDoc["services"].([]any); ok {
+			for _, item := range list {
+				if s, ok := item.(string); ok {
+					addSvc(s)
+				}
 			}
 		}
 	}
+	for _, s := range sib.services {
+		addSvc(s)
+	}
+
+	requiredServices := []string{"HandlerService", "StatsService"}
+	missingRequired := false
+	for _, reqSvc := range requiredServices {
+		if !seenSvc[reqSvc] {
+			missingRequired = true
+			addSvc(reqSvc)
+		}
+	}
+
+	docHasStats := hasStatsBlock(doc)
+	docHasInbound, docAPIInTag := findAPIInbound(doc, port, apiInTag, false)
+	hasStats := docHasStats || sib.hasStats
+	hasInbound := docHasInbound || sib.hasInbound
+	effectiveInTag := sib.inboundTag
+	if effectiveInTag == "" {
+		effectiveInTag = docAPIInTag
+	}
+	if effectiveInTag == "" {
+		effectiveInTag = apiInTag
+	}
+
+	// Build declared outbound tags so dangling-API-tag cleanup never rewrites real outbounds.
+	declaredOutbounds := make(map[string]bool, len(sib.outboundTags))
+	for tag := range sib.outboundTags {
+		declaredOutbounds[tag] = true
+	}
+	if obs, ok := doc["outbounds"].([]any); ok {
+		for _, rawOb := range obs {
+			if m, ok := rawOb.(map[string]any); ok {
+				if tag, _ := m["tag"].(string); strings.TrimSpace(tag) != "" {
+					declaredOutbounds[strings.TrimSpace(tag)] = true
+				}
+			}
+		}
+	}
+	staleAPITags := make(map[string]bool)
+	markStale := func(tag string) {
+		tag = strings.TrimSpace(tag)
+		if tag != "" && tag != apiTag && !declaredOutbounds[tag] {
+			staleAPITags[tag] = true
+		}
+	}
+	markStale(docAPITag)
+	markStale(defaultAPITag)
+	for tag := range sib.allAPITags {
+		markStale(tag)
+	}
+
+	modified := false
+	docTagMismatch := docHasAPI && docAPITag != apiTag
+	if !docHasAPI {
+		if !sib.hasAPI || missingRequired || sib.needsAPIOverride {
+			doc["api"] = map[string]any{
+				"tag":      apiTag,
+				"services": mergedServices,
+			}
+			modified = true
+		}
+	} else {
+		if docAPITag != apiTag {
+			apiDoc["tag"] = apiTag
+			modified = true
+		}
+		if missingRequired || sib.needsAPIOverride {
+			apiDoc["services"] = mergedServices
+			modified = true
+		}
+		doc["api"] = apiDoc
+	}
+
+	if !hasStats {
+		doc["stats"] = map[string]any{}
+		modified = true
+	}
+
 	if !hasInbound {
+		inbounds, _ := doc["inbounds"].([]any)
 		inbounds = append(inbounds, map[string]any{
 			"tag":      apiInTag,
 			"listen":   host,
@@ -257,52 +591,380 @@ func (e *ExternalManager) EnsureExternalAPIConfig(rawCfg []byte) ([]byte, error)
 			"settings": map[string]any{"address": host},
 		})
 		doc["inbounds"] = inbounds
+		effectiveInTag = apiInTag
+		modified = true
 	}
 
-	routing, _ := doc["routing"].(map[string]any)
-	if routing == nil {
-		routing = map[string]any{"domainStrategy": "AsIs"}
+	// Rewrite any stale API outboundTag in doc["routing"]["rules"] before rule matching.
+	docRouting, _ := doc["routing"].(map[string]any)
+	docRules, _ := docRouting["rules"].([]any)
+	if len(docRules) > 0 && len(staleAPITags) > 0 {
+		rewritten, changed := rewriteStaleAPIRules(docRules, staleAPITags, apiTag)
+		if changed {
+			docRules = rewritten
+			docRouting["rules"] = docRules
+			doc["routing"] = docRouting
+			modified = true
+		}
 	}
-	rules, _ := routing["rules"].([]any)
-	hasRule := false
-	for _, rawRule := range rules {
-		if m, ok := rawRule.(map[string]any); ok {
-			if ob, _ := m["outboundTag"].(string); ob == apiTag {
-				hasRule = true
-				break
+
+	docHasRule := rulesHaveAPI(docRules, effectiveInTag, apiTag)
+	sibEffectiveRules := sib.allRules
+	if len(sibEffectiveRules) > 0 && len(staleAPITags) > 0 {
+		sibEffectiveRules, _ = rewriteStaleAPIRules(sibEffectiveRules, staleAPITags, apiTag)
+	}
+	sibHasRule := rulesHaveAPI(sibEffectiveRules, effectiveInTag, apiTag)
+	hasRule := docHasRule || sibHasRule
+
+	if !hasRule {
+		if docRouting == nil {
+			docRouting = map[string]any{"domainStrategy": "AsIs"}
+		}
+		docRules = append([]any{map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{effectiveInTag},
+			"outboundTag": apiTag,
+		}}, docRules...)
+		docRouting["rules"] = docRules
+		doc["routing"] = docRouting
+		modified = true
+	}
+
+	needOverrideFile := sib.needsAPIOverride ||
+		sib.hasLaterRouting ||
+		(sib.hasLaterAPI && (docTagMismatch || sib.lastLaterAPITag == ""))
+
+	var apiOverride []byte
+	if needOverrideFile {
+		overrideDoc := map[string]any{
+			"api": map[string]any{
+				"tag":      apiTag,
+				"services": mergedServices,
+			},
+		}
+		if sib.hasLaterRouting {
+			overrideDoc["routing"] = buildAuthoritativeRouting(docRouting, sib.laterRoutings, effectiveInTag, apiTag, staleAPITags)
+		}
+		overrideBytes, merr := json.Marshal(overrideDoc)
+		if merr != nil {
+			return rawCfg, nil, merr
+		}
+		apiOverride = overrideBytes
+	}
+
+	if !modified {
+		return rawCfg, apiOverride, nil
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return rawCfg, nil, err
+	}
+	return out, apiOverride, nil
+}
+
+type confDirAPIState struct {
+	hasAPI           bool
+	apiTag           string
+	allAPITags       map[string]bool
+	services         []string
+	hasLaterAPI      bool
+	lastLaterAPITag  string
+	needsAPIOverride bool
+	hasLaterRouting  bool
+	laterRoutings    []map[string]any
+	hasStats         bool
+	hasInbound       bool
+	inboundTag       string
+	outboundTags     map[string]bool
+	allRules         []any
+}
+
+func hasStatsBlock(doc map[string]any) bool {
+	_, ok := doc["stats"].(map[string]any)
+	return ok
+}
+
+func jsonPortNumber(v any) (int, bool) {
+	switch p := v.(type) {
+	case float64:
+		return int(p), true
+	case int:
+		return p, true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(p))
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func findAPIInbound(doc map[string]any, apiPort int, defaultTag string, siblingOnly bool) (bool, string) {
+	inbs, _ := doc["inbounds"].([]any)
+	for _, rawInb := range inbs {
+		m, ok := rawInb.(map[string]any)
+		if !ok {
+			continue
+		}
+		tag, _ := m["tag"].(string)
+		proto, _ := m["protocol"].(string)
+		p, hasPort := jsonPortNumber(m["port"])
+		if siblingOnly {
+			if hasPort && p == apiPort && strings.EqualFold(strings.TrimSpace(proto), "dokodemo-door") {
+				return true, strings.TrimSpace(tag)
+			}
+			continue
+		}
+		if defaultTag != "" && tag == defaultTag {
+			return true, tag
+		}
+		if hasPort && p == apiPort && (proto == "" || strings.EqualFold(strings.TrimSpace(proto), "dokodemo-door")) {
+			return true, tag
+		}
+	}
+	return false, ""
+}
+
+func ruleMatchesAPI(rawRule any, effectiveInTag, apiTag string) bool {
+	if effectiveInTag == "" || apiTag == "" {
+		return false
+	}
+	m, ok := rawRule.(map[string]any)
+	if !ok {
+		return false
+	}
+	ob, _ := m["outboundTag"].(string)
+	if strings.TrimSpace(ob) != apiTag {
+		return false
+	}
+	switch inTags := m["inboundTag"].(type) {
+	case []any:
+		for _, item := range inTags {
+			if t, ok := item.(string); ok && strings.TrimSpace(t) == effectiveInTag {
+				return true
+			}
+		}
+	case []string:
+		for _, t := range inTags {
+			if strings.TrimSpace(t) == effectiveInTag {
+				return true
 			}
 		}
 	}
-	if !hasRule {
-		rules = append([]any{map[string]any{
-			"type":        "field",
-			"inboundTag":  []string{apiInTag},
-			"outboundTag": apiTag,
-		}}, rules...)
-		routing["rules"] = rules
-	}
-	doc["routing"] = routing
-
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return rawCfg, err
-	}
-	return out, nil
+	return false
 }
 
-func confDirHasExternalAPI(confDir string, apiPort int) bool {
-	if strings.TrimSpace(confDir) == "" {
+func rulesHaveAPI(rules []any, effectiveInTag, apiTag string) bool {
+	for _, rawRule := range rules {
+		if ruleMatchesAPI(rawRule, effectiveInTag, apiTag) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneRuleMap(rawRule any) (map[string]any, bool) {
+	b, err := json.Marshal(rawRule)
+	if err != nil {
+		return nil, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, false
+	}
+	return m, true
+}
+
+func rewriteStaleAPIRules(rules []any, staleAPITags map[string]bool, apiTag string) ([]any, bool) {
+	if len(rules) == 0 || len(staleAPITags) == 0 || apiTag == "" {
+		return rules, false
+	}
+	out := make([]any, len(rules))
+	changed := false
+	for i, rawRule := range rules {
+		m, ok := rawRule.(map[string]any)
+		if !ok {
+			out[i] = rawRule
+			continue
+		}
+		ob, _ := m["outboundTag"].(string)
+		if staleAPITags[strings.TrimSpace(ob)] {
+			cp, ok := cloneRuleMap(m)
+			if ok {
+				cp["outboundTag"] = apiTag
+				out[i] = cp
+				changed = true
+				continue
+			}
+		}
+		out[i] = rawRule
+	}
+	return out, changed
+}
+
+func canonicalRuleKey(rawRule any) string {
+	b, err := json.Marshal(rawRule)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func isExactSingleInboundAPIRule(rawRule any, effectiveInTag, apiTag string) bool {
+	m, ok := rawRule.(map[string]any)
+	if !ok {
 		return false
+	}
+	ob, _ := m["outboundTag"].(string)
+	if strings.TrimSpace(ob) != apiTag {
+		return false
+	}
+	var tags []string
+	switch inTags := m["inboundTag"].(type) {
+	case []any:
+		for _, item := range inTags {
+			if t, ok := item.(string); ok {
+				tags = append(tags, strings.TrimSpace(t))
+			}
+		}
+	case []string:
+		for _, t := range inTags {
+			tags = append(tags, strings.TrimSpace(t))
+		}
+	}
+	return len(tags) == 1 && tags[0] == effectiveInTag
+}
+
+func mergeBalancers(existing, incoming []any) []any {
+	order := make([]string, 0, len(existing)+len(incoming))
+	byTag := make(map[string]any, len(existing)+len(incoming))
+	var anon []any
+	add := func(item any) {
+		m, ok := item.(map[string]any)
+		if !ok {
+			anon = append(anon, item)
+			return
+		}
+		tag, _ := m["tag"].(string)
+		tag = strings.TrimSpace(tag)
+		if tag == "" {
+			anon = append(anon, item)
+			return
+		}
+		if _, exists := byTag[tag]; !exists {
+			order = append(order, tag)
+		}
+		byTag[tag] = item
+	}
+	for _, it := range existing {
+		add(it)
+	}
+	for _, it := range incoming {
+		add(it)
+	}
+	out := make([]any, 0, len(order)+len(anon))
+	for _, tag := range order {
+		out = append(out, byTag[tag])
+	}
+	out = append(out, anon...)
+	return out
+}
+
+func buildAuthoritativeRouting(docRouting map[string]any, laterRoutings []map[string]any, effectiveInTag, apiTag string, staleAPITags map[string]bool) map[string]any {
+	merged := make(map[string]any)
+	var balancers []any
+	copyMeta := func(src map[string]any) {
+		for k, v := range src {
+			if k == "rules" {
+				continue
+			}
+			if k == "balancers" {
+				if arr, ok := v.([]any); ok {
+					balancers = mergeBalancers(balancers, arr)
+				}
+				continue
+			}
+			if v != nil {
+				merged[k] = v
+			}
+		}
+	}
+	if docRouting != nil {
+		copyMeta(docRouting)
+	}
+	for _, lr := range laterRoutings {
+		copyMeta(lr)
+	}
+	if len(balancers) > 0 {
+		merged["balancers"] = balancers
+	}
+
+	topRule := map[string]any{
+		"type":        "field",
+		"inboundTag":  []string{effectiveInTag},
+		"outboundTag": apiTag,
+	}
+	seen := make(map[string]bool)
+	rules := make([]any, 0)
+	addRule := func(r any) {
+		key := canonicalRuleKey(r)
+		if key != "" && seen[key] {
+			return
+		}
+		if key != "" {
+			seen[key] = true
+		}
+		rules = append(rules, r)
+	}
+	addRule(topRule)
+
+	appendFiltered := func(src []any) {
+		if len(src) == 0 {
+			return
+		}
+		rewritten, _ := rewriteStaleAPIRules(src, staleAPITags, apiTag)
+		for _, r := range rewritten {
+			if isExactSingleInboundAPIRule(r, effectiveInTag, apiTag) {
+				continue
+			}
+			addRule(r)
+		}
+	}
+	if docRouting != nil {
+		if docRules, ok := docRouting["rules"].([]any); ok {
+			appendFiltered(docRules)
+		}
+	}
+	for _, lr := range laterRoutings {
+		if sibRules, ok := lr["rules"].([]any); ok {
+			appendFiltered(sibRules)
+		}
+	}
+	merged["rules"] = rules
+	return merged
+}
+
+func scanConfDirAPI(confDir string, apiPort int) confDirAPIState {
+	st := confDirAPIState{
+		allAPITags:   make(map[string]bool),
+		outboundTags: make(map[string]bool),
+	}
+	if strings.TrimSpace(confDir) == "" {
+		return st
 	}
 	entries, err := os.ReadDir(confDir)
 	if err != nil {
-		return false
+		return st
 	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	seenSvc := make(map[string]bool)
 	for _, ent := range entries {
-		if ent.IsDir() || ent.Name() == "00-subseek.json" || !strings.HasSuffix(strings.ToLower(ent.Name()), ".json") {
+		name := ent.Name()
+		if ent.IsDir() || name == mainConfigFileName || name == overrideAPIFileName || !strings.HasSuffix(strings.ToLower(name), ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(confDir, ent.Name()))
+		data, err := os.ReadFile(filepath.Join(confDir, name))
 		if err != nil {
 			continue
 		}
@@ -310,37 +972,114 @@ func confDirHasExternalAPI(confDir string, apiPort int) bool {
 		if json.Unmarshal(data, &doc) != nil {
 			continue
 		}
-		if _, ok := doc["api"]; ok {
-			return true
+		if apiObj, ok := doc["api"].(map[string]any); ok {
+			st.hasAPI = true
+			curTag := ""
+			if t, _ := apiObj["tag"].(string); strings.TrimSpace(t) != "" {
+				curTag = strings.TrimSpace(t)
+				st.allAPITags[curTag] = true
+				if st.apiTag == "" {
+					st.apiTag = curTag
+				}
+			}
+			fileSvc := make(map[string]bool)
+			if list, ok := apiObj["services"].([]any); ok {
+				for _, item := range list {
+					if s, ok := item.(string); ok {
+						s = strings.TrimSpace(s)
+						if s != "" {
+							fileSvc[s] = true
+							if !seenSvc[s] {
+								seenSvc[s] = true
+								st.services = append(st.services, s)
+							}
+						}
+					}
+				}
+			}
+			// entries are sorted lexically; track the last overriding file after 00-subseek.json.
+			if name > mainConfigFileName {
+				st.hasLaterAPI = true
+				st.lastLaterAPITag = curTag
+				st.needsAPIOverride = !fileSvc["HandlerService"] || !fileSvc["StatsService"]
+			}
 		}
-		if inbs, ok := doc["inbounds"].([]any); ok {
-			for _, rawInb := range inbs {
-				if m, ok := rawInb.(map[string]any); ok {
-					if p, ok := m["port"].(float64); ok && int(p) == apiPort {
-						return true
+		if hasStatsBlock(doc) {
+			st.hasStats = true
+		}
+		if found, tag := findAPIInbound(doc, apiPort, "", true); found {
+			st.hasInbound = true
+			if st.inboundTag == "" {
+				st.inboundTag = tag
+			}
+		}
+		if obs, ok := doc["outbounds"].([]any); ok {
+			for _, rawOb := range obs {
+				if m, ok := rawOb.(map[string]any); ok {
+					if tag, _ := m["tag"].(string); strings.TrimSpace(tag) != "" {
+						st.outboundTags[strings.TrimSpace(tag)] = true
 					}
 				}
 			}
 		}
+		if routing, ok := doc["routing"].(map[string]any); ok {
+			if name > mainConfigFileName {
+				st.hasLaterRouting = true
+				st.laterRoutings = append(st.laterRoutings, routing)
+			}
+			if rules, ok := routing["rules"].([]any); ok {
+				st.allRules = append(st.allRules, rules...)
+			}
+		}
 	}
-	return false
+	return st
+}
+
+func writeFileAtomic(dst string, data []byte) error {
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // WriteConfigAtomic writes rawJSON into confdir/00-subseek.json atomically.
 func (e *ExternalManager) WriteConfigAtomic(rawJSON []byte) (string, error) {
-	if e.ConfDir == "" {
+	confDir := e.GetConfDir()
+	if confDir == "" {
 		return "", fmt.Errorf("external xray confdir is empty")
 	}
-	if err := os.MkdirAll(e.ConfDir, 0o755); err != nil {
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(e.ConfDir, "00-subseek.json")
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, rawJSON, 0o600); err != nil {
+	dst := filepath.Join(confDir, mainConfigFileName)
+	if err := writeFileAtomic(dst, rawJSON); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+	return dst, nil
+}
+
+// WriteConfigFilesAtomic atomically writes 00-subseek.json and either atomically
+// writes zz-subseek-api.json (when apiOverride is non-empty) or removes any stale
+// zz-subseek-api.json left over from earlier overrides.
+func (e *ExternalManager) WriteConfigFilesAtomic(rawJSON, apiOverride []byte) (string, error) {
+	confDir := e.GetConfDir()
+	dst, err := e.WriteConfigAtomic(rawJSON)
+	if err != nil {
+		return "", err
+	}
+	overrideDst := filepath.Join(confDir, overrideAPIFileName)
+	if len(apiOverride) > 0 {
+		if err := writeFileAtomic(overrideDst, apiOverride); err != nil {
+			return "", err
+		}
+		return dst, nil
+	}
+	if err := os.Remove(overrideDst); err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
 	return dst, nil
@@ -381,7 +1120,56 @@ func (e *ExternalManager) ListInbounds(ctx context.Context, includeUsers bool) (
 	return out, nil
 }
 
+func isUserAlreadyExistsErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already exists")
+}
+
+func isNeedFullSyncExternalErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Unimplemented, codes.Unavailable, codes.FailedPrecondition:
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, pat := range []string{
+		"handler not found",
+		"inbound not found",
+		"not found: handler",
+		"unsupported",
+		"does not implement",
+		"usermanager",
+		"user manager",
+		"unknown service",
+		"refusing to remove the last user",
+		"remove the last user",
+		"at least one user",
+	} {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func wrapExternalFullSyncErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isNeedFullSyncExternalErr(err) {
+		return fmt.Errorf("%w: %v", ErrNeedFullSync, err)
+	}
+	return err
+}
+
 // AddUser calls HandlerService.AlterInbound with AddUserOperation.
+// If the email already exists on the inbound, it removes and re-adds idempotently.
+// Unavailable/unsupported/missing-handler errors are wrapped with ErrNeedFullSync.
 func (e *ExternalManager) AddUser(ctx context.Context, cred wproto.UserCredential) error {
 	acct, err := buildUserAccount(cred)
 	if err != nil {
@@ -389,30 +1177,42 @@ func (e *ExternalManager) AddUser(ctx context.Context, cred wproto.UserCredentia
 	}
 	conn, err := e.dialGRPC()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrNeedFullSync, err)
 	}
 	defer conn.Close()
 
+	tag := cred.EffectiveTag()
 	hc := proxymancmd.NewHandlerServiceClient(conn)
-	op := &proxymancmd.AddUserOperation{
-		User: &xprot.User{
-			Level:   cred.Level,
-			Email:   cred.Email,
-			Account: acct,
-		},
+	req := &proxymancmd.AlterInboundRequest{
+		Tag: tag,
+		Operation: xserial.ToTypedMessage(&proxymancmd.AddUserOperation{
+			User: &xprot.User{
+				Level:   cred.Level,
+				Email:   cred.Email,
+				Account: acct,
+			},
+		}),
 	}
-	_, err = hc.AlterInbound(ctx, &proxymancmd.AlterInboundRequest{
-		Tag:       cred.EffectiveTag(),
-		Operation: xserial.ToTypedMessage(op),
-	})
-	return err
+	_, err = hc.AlterInbound(ctx, req)
+	if err != nil && isUserAlreadyExistsErr(err) {
+		if rmErr := e.RemoveUser(ctx, tag, cred.Email); rmErr != nil {
+			return rmErr
+		}
+		_, err = hc.AlterInbound(ctx, req)
+		if err != nil {
+			return fmt.Errorf("%w: re-add user after remove failed: %v", ErrNeedFullSync, err)
+		}
+	}
+	return wrapExternalFullSyncErr(err)
 }
 
 // RemoveUser calls HandlerService.AlterInbound with RemoveUserOperation.
+// Missing user emails are treated as idempotent success; missing handlers or
+// unsupported/unavailable RPC errors are wrapped with ErrNeedFullSync.
 func (e *ExternalManager) RemoveUser(ctx context.Context, tag, email string) error {
 	conn, err := e.dialGRPC()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrNeedFullSync, err)
 	}
 	defer conn.Close()
 
@@ -421,7 +1221,10 @@ func (e *ExternalManager) RemoveUser(ctx context.Context, tag, email string) err
 		Tag:       tag,
 		Operation: xserial.ToTypedMessage(&proxymancmd.RemoveUserOperation{Email: email}),
 	})
-	return err
+	if err == nil || isUserNotFoundErr(err) {
+		return nil
+	}
+	return wrapExternalFullSyncErr(err)
 }
 
 func (e *ExternalManager) queryTrafficStats(ctx context.Context, pattern string, reset bool) (map[string][2]int64, error) {

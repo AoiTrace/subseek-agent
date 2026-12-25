@@ -82,14 +82,17 @@ func EmbeddedCoreVersion() string {
 }
 
 // EmbeddedManager owns an in-process Xray core instance with RateLimitDispatcher
-// and VisionLimiterHook integration.
+// and VisionLimiterHook integration. rawConfig tracks the authoritative evolved
+// effectiveRawConfig synchronized with every dynamic mutation.
 type EmbeddedManager struct {
-	mu         sync.Mutex
-	instance   *core.Instance
-	registry   *limiter.Registry
-	registryID string
-	geoDataDir string
-	rawConfig  []byte
+	mu             sync.Mutex
+	instance       *core.Instance
+	registry       *limiter.Registry
+	registryID     string
+	geoDataDir     string
+	rawConfig      []byte
+	configDesynced bool
+	generation     uint64
 }
 
 // NewEmbeddedManager creates a manager bound to reg.
@@ -118,11 +121,71 @@ func (m *EmbeddedManager) IsRunning() bool {
 	return m.instance != nil
 }
 
-// RawConfig returns a copy of the last loaded raw JSON config.
+// RawConfig returns a copy of the authoritative effectiveRawConfig synchronized with dynamic mutations.
 func (m *EmbeddedManager) RawConfig() []byte {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]byte(nil), m.rawConfig...)
+}
+
+// ConfigDesynced reports whether a previous dynamic mutation failed to evolve effectiveRawConfig.
+func (m *EmbeddedManager) ConfigDesynced() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configDesynced
+}
+
+func (m *EmbeddedManager) markDesynced() {
+	m.mu.Lock()
+	m.configDesynced = true
+	m.mu.Unlock()
+}
+
+func isUserNotFoundErr(err error) bool {
+	if err == nil || isLastUserRemovalErr(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "handler") ||
+		strings.Contains(msg, "inbound") ||
+		strings.Contains(msg, "usermanager") ||
+		strings.Contains(msg, "user manager") {
+		return false
+	}
+	hasUser := strings.Contains(msg, "user ") ||
+		strings.Contains(msg, "user:") ||
+		strings.Contains(msg, "email ") ||
+		strings.Contains(msg, "email:")
+	hasMissing := strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "does not exist")
+	return hasUser && hasMissing
+}
+
+func isLastUserRemovalErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "refusing to remove the last user") ||
+		strings.Contains(msg, "remove the last user") ||
+		strings.Contains(msg, "at least one user")
+}
+
+func wrapLastUserRemovalErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isLastUserRemovalErr(err) {
+		return fmt.Errorf("%w: %v", ErrNeedFullSync, err)
+	}
+	return err
+}
+
+// Generation returns a monotonic counter incremented each time StartJSON replaces the running instance.
+func (m *EmbeddedManager) Generation() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.generation
 }
 
 // StartJSON parses rawJSON via infra/conf/serial, injects RateLimitDispatcher,
@@ -156,6 +219,8 @@ func (m *EmbeddedManager) StartJSON(rawJSON []byte) error {
 	old := m.instance
 	m.instance = inst
 	m.rawConfig = append([]byte(nil), rawJSON...)
+	m.configDesynced = false
+	m.generation++
 	if old != nil {
 		_ = old.Close()
 	}
@@ -209,6 +274,9 @@ func (m *EmbeddedManager) AddInboundJSON(rawInbound []byte) error {
 	if err := core.AddInboundHandler(inst, cfg); err != nil {
 		return fmt.Errorf("add inbound handler: %w", err)
 	}
+	m.evolveRawConfig(func(raw []byte) ([]byte, error) {
+		return upsertDetourInConfig(raw, "inbounds", rawInbound)
+	})
 	return nil
 }
 
@@ -224,7 +292,13 @@ func (m *EmbeddedManager) RemoveInbound(ctx context.Context, tag string) error {
 	if !ok || ihm == nil {
 		return errors.New("inbound manager feature unavailable")
 	}
-	return ihm.RemoveHandler(ctx, tag)
+	if err := ihm.RemoveHandler(ctx, tag); err != nil {
+		return err
+	}
+	m.evolveRawConfig(func(raw []byte) ([]byte, error) {
+		return removeDetourFromConfig(raw, "inbounds", tag)
+	})
+	return nil
 }
 
 // AddOutboundJSON hot-adds an outbound handler without restarting core.Instance.
@@ -246,6 +320,9 @@ func (m *EmbeddedManager) AddOutboundJSON(rawOutbound []byte) error {
 	if err := core.AddOutboundHandler(inst, cfg); err != nil {
 		return fmt.Errorf("add outbound handler: %w", err)
 	}
+	m.evolveRawConfig(func(raw []byte) ([]byte, error) {
+		return upsertDetourInConfig(raw, "outbounds", rawOutbound)
+	})
 	return nil
 }
 
@@ -261,7 +338,13 @@ func (m *EmbeddedManager) RemoveOutbound(ctx context.Context, tag string) error 
 	if !ok || ohm == nil {
 		return errors.New("outbound manager feature unavailable")
 	}
-	return ohm.RemoveHandler(ctx, tag)
+	if err := ohm.RemoveHandler(ctx, tag); err != nil {
+		return err
+	}
+	m.evolveRawConfig(func(raw []byte) ([]byte, error) {
+		return removeDetourFromConfig(raw, "outbounds", tag)
+	})
+	return nil
 }
 
 func (m *EmbeddedManager) userManager(ctx context.Context, tag string) (proxy.UserManager, error) {
@@ -307,23 +390,86 @@ func findMatchingUserEmail(ctx context.Context, um proxy.UserManager, rawEmail s
 	return ""
 }
 
-// UpsertUser dynamically adds or replaces a user credential on an active inbound.
+// HasInbound reports whether an inbound handler with the given tag is currently registered.
+func (m *EmbeddedManager) HasInbound(ctx context.Context, tag string) bool {
+	if tag == "" {
+		return false
+	}
+	m.mu.Lock()
+	inst := m.instance
+	m.mu.Unlock()
+	if inst == nil {
+		return false
+	}
+	ihm, ok := inst.GetFeature(inbound.ManagerType()).(inbound.Manager)
+	if !ok || ihm == nil {
+		return false
+	}
+	h, err := ihm.GetHandler(ctx, tag)
+	return err == nil && h != nil
+}
+
+// HasOutbound reports whether an outbound handler with the given tag is currently registered.
+func (m *EmbeddedManager) HasOutbound(ctx context.Context, tag string) bool {
+	if tag == "" {
+		return false
+	}
+	m.mu.Lock()
+	inst := m.instance
+	m.mu.Unlock()
+	if inst == nil {
+		return false
+	}
+	ohm, ok := inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !ok || ohm == nil {
+		return false
+	}
+	return ohm.GetHandler(tag) != nil
+}
+
+// UpsertUser dynamically adds or replaces a user credential on an active inbound
+// and mirrors the mutation into effectiveRawConfig.
 func (m *EmbeddedManager) UpsertUser(ctx context.Context, cred wproto.UserCredential) error {
 	um, err := m.userManager(ctx, cred.EffectiveTag())
 	if err != nil {
 		return err
 	}
+	return m.upsertUserWithManager(ctx, um, cred)
+}
+
+func (m *EmbeddedManager) upsertUserWithManager(ctx context.Context, um proxy.UserManager, cred wproto.UserCredential) error {
 	memUser, err := buildMemoryUser(cred)
 	if err != nil {
 		return err
 	}
+	removedExisting := false
 	if existing := findMatchingUserEmail(ctx, um, cred.Email); existing != "" {
-		_ = um.RemoveUser(ctx, existing)
+		if rmErr := um.RemoveUser(ctx, existing); rmErr != nil {
+			if isLastUserRemovalErr(rmErr) {
+				return wrapLastUserRemovalErr(rmErr)
+			}
+			if !isUserNotFoundErr(rmErr) {
+				return rmErr
+			}
+		} else {
+			removedExisting = true
+		}
 	}
-	return um.AddUser(ctx, memUser)
+	if err := um.AddUser(ctx, memUser); err != nil {
+		if removedExisting {
+			m.markDesynced()
+			return fmt.Errorf("%w: re-add user after remove failed: %v", ErrNeedFullSync, err)
+		}
+		return wrapLastUserRemovalErr(err)
+	}
+	m.evolveRawConfig(func(raw []byte) ([]byte, error) {
+		return upsertUserInConfig(raw, cred)
+	})
+	return nil
 }
 
-// RemoveUser dynamically removes a user by email from an active inbound (instant revocation).
+// RemoveUser dynamically removes a user by email from an active inbound (instant revocation)
+// and mirrors the removal into effectiveRawConfig. Missing users are treated as idempotent success.
 func (m *EmbeddedManager) RemoveUser(ctx context.Context, tag, email string) error {
 	um, err := m.userManager(ctx, tag)
 	if err != nil {
@@ -333,7 +479,212 @@ func (m *EmbeddedManager) RemoveUser(ctx context.Context, tag, email string) err
 	if existing := findMatchingUserEmail(ctx, um, email); existing != "" {
 		targetEmail = existing
 	}
-	return um.RemoveUser(ctx, targetEmail)
+	if err := um.RemoveUser(ctx, targetEmail); err != nil {
+		if isUserNotFoundErr(err) {
+			m.evolveRawConfig(func(raw []byte) ([]byte, error) {
+				return removeUserFromConfig(raw, tag, email)
+			})
+			return nil
+		}
+		return wrapLastUserRemovalErr(err)
+	}
+	m.evolveRawConfig(func(raw []byte) ([]byte, error) {
+		return removeUserFromConfig(raw, tag, email)
+	})
+	return nil
+}
+
+func (m *EmbeddedManager) evolveRawConfig(fn func([]byte) ([]byte, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.rawConfig) == 0 {
+		m.configDesynced = true
+		return
+	}
+	updated, err := fn(m.rawConfig)
+	if err != nil {
+		m.configDesynced = true
+		return
+	}
+	m.rawConfig = updated
+}
+
+func runtimeEmailMatches(existingEmail, wantEmail string) bool {
+	if existingEmail == "" || wantEmail == "" {
+		return false
+	}
+	if existingEmail == wantEmail {
+		return true
+	}
+	wantTag, wantBase := wproto.DecodeRuntimeEmail(wantEmail)
+	gotTag, gotBase := wproto.DecodeRuntimeEmail(existingEmail)
+	return gotBase == wantBase && (wantTag == "" || gotTag == "" || wantTag == gotTag)
+}
+
+func upsertDetourInConfig(raw []byte, section string, itemRaw []byte) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	var item map[string]any
+	if err := json.Unmarshal(itemRaw, &item); err != nil {
+		return nil, err
+	}
+	tag, _ := item["tag"].(string)
+	list, _ := doc[section].([]any)
+	next := make([]any, 0, len(list)+1)
+	for _, entry := range list {
+		if m, ok := entry.(map[string]any); ok && tag != "" {
+			if et, _ := m["tag"].(string); et == tag {
+				continue
+			}
+		}
+		next = append(next, entry)
+	}
+	next = append(next, item)
+	doc[section] = next
+	return json.Marshal(doc)
+}
+
+func removeDetourFromConfig(raw []byte, section, tag string) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	list, _ := doc[section].([]any)
+	next := make([]any, 0, len(list))
+	for _, entry := range list {
+		if m, ok := entry.(map[string]any); ok {
+			if et, _ := m["tag"].(string); et == tag {
+				continue
+			}
+		}
+		next = append(next, entry)
+	}
+	doc[section] = next
+	return json.Marshal(doc)
+}
+
+func filterUserList(list []any, targetEmail string) []any {
+	out := make([]any, 0, len(list))
+	for _, entry := range list {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		em, _ := m["email"].(string)
+		if runtimeEmailMatches(em, targetEmail) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func defaultUserListKey(protocol string) string {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "wireguard":
+		return "peers"
+	case "vless", "vmess", "trojan", "shadowsocks", "shadowsocks_2022", "ss2022":
+		return "clients"
+	default:
+		return "users"
+	}
+}
+
+func upsertUserInConfig(raw []byte, cred wproto.UserCredential) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	tag := cred.EffectiveTag()
+	inbounds, _ := doc["inbounds"].([]any)
+	found := false
+	for i, rawInb := range inbounds {
+		inb, ok := rawInb.(map[string]any)
+		if !ok {
+			continue
+		}
+		if et, _ := inb["tag"].(string); et != tag {
+			continue
+		}
+		found = true
+		settings, _ := inb["settings"].(map[string]any)
+		if settings == nil {
+			settings = make(map[string]any)
+		}
+		userObj := make(map[string]any)
+		if len(cred.Account) > 0 {
+			if err := json.Unmarshal(cred.Account, &userObj); err != nil {
+				return nil, err
+			}
+		}
+		userObj["email"] = cred.Email
+		if cred.Level > 0 {
+			userObj["level"] = cred.Level
+		}
+		targetKey := ""
+		for _, key := range []string{"clients", "users", "peers"} {
+			if list, exists := settings[key].([]any); exists {
+				settings[key] = filterUserList(list, cred.Email)
+				if targetKey == "" {
+					targetKey = key
+				}
+			}
+		}
+		if targetKey == "" {
+			protoName := cred.Protocol
+			if protoName == "" {
+				protoName, _ = inb["protocol"].(string)
+			}
+			targetKey = defaultUserListKey(protoName)
+		}
+		list, _ := settings[targetKey].([]any)
+		settings[targetKey] = append(list, userObj)
+		inb["settings"] = settings
+		inbounds[i] = inb
+		break
+	}
+	if !found {
+		return nil, fmt.Errorf("inbound %q not found in effectiveRawConfig", tag)
+	}
+	doc["inbounds"] = inbounds
+	return json.Marshal(doc)
+}
+
+func removeUserFromConfig(raw []byte, tag, email string) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	inbounds, _ := doc["inbounds"].([]any)
+	found := false
+	for i, rawInb := range inbounds {
+		inb, ok := rawInb.(map[string]any)
+		if !ok {
+			continue
+		}
+		if et, _ := inb["tag"].(string); et != tag {
+			continue
+		}
+		found = true
+		if settings, ok := inb["settings"].(map[string]any); ok {
+			for _, key := range []string{"clients", "users", "peers"} {
+				if list, exists := settings[key].([]any); exists {
+					settings[key] = filterUserList(list, email)
+				}
+			}
+			inb["settings"] = settings
+			inbounds[i] = inb
+		}
+		break
+	}
+	if !found {
+		return nil, fmt.Errorf("inbound %q not found in effectiveRawConfig", tag)
+	}
+	doc["inbounds"] = inbounds
+	return json.Marshal(doc)
 }
 
 // ScanInbounds enumerates active inbound handlers and their users without locking hazards.

@@ -125,7 +125,7 @@ func TestNginxDeployMasterFlatFields(t *testing.T) {
 		return []byte("ok"), nil
 	}
 	res := dep.Deploy(context.Background(), protocol.NginxDeployPayload{
-		SiteID:        77,
+		SiteID:        "77",
 		Domain:        "app.example.com",
 		ConfigContent: "server { server_name app.example.com; }",
 		CertPEM:       "CERT-DATA",
@@ -134,7 +134,7 @@ func TestNginxDeployMasterFlatFields(t *testing.T) {
 		PathKey:       filepath.Join(certDir, "app.key"),
 		Reload:        true,
 	})
-	if !res.OK || res.SiteID != 77 {
+	if !res.OK || res.SiteID != "77" {
 		t.Fatalf("unexpected flat deploy result: %+v", res)
 	}
 	if b, err := os.ReadFile(filepath.Join(confDir, "subseek-app.example.com.conf")); err != nil || !strings.Contains(string(b), "app.example.com") {

@@ -40,8 +40,9 @@ type activeRelayRule struct {
 	bytesDown   atomic.Int64
 	deltaUp     atomic.Int64
 	deltaDown   atomic.Int64
-	clientIPsMu sync.Mutex
-	clientIPs   map[string]struct{}
+	clientIPsMu     sync.Mutex
+	clientIPs       map[string]struct{}
+	activeClientIPs map[string]int
 	stickyMu    sync.Mutex
 	sticky      map[string]stickyEntry
 	rr          atomic.Uint64
@@ -57,6 +58,37 @@ func (ar *activeRelayRule) recordClientIP(ip string) {
 		ar.clientIPs[ip] = struct{}{}
 	}
 	ar.clientIPsMu.Unlock()
+}
+
+func (ar *activeRelayRule) acquireActiveClientIP(ip string) func() {
+	if ip == "" {
+		return func() {}
+	}
+	ar.clientIPsMu.Lock()
+	tracked := false
+	if cnt, ok := ar.activeClientIPs[ip]; ok {
+		ar.activeClientIPs[ip] = cnt + 1
+		tracked = true
+	} else if len(ar.activeClientIPs) < maxTrackedClientIPs {
+		ar.activeClientIPs[ip] = 1
+		tracked = true
+	}
+	ar.clientIPsMu.Unlock()
+	if !tracked {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			ar.clientIPsMu.Lock()
+			if cnt := ar.activeClientIPs[ip]; cnt <= 1 {
+				delete(ar.activeClientIPs, ip)
+			} else {
+				ar.activeClientIPs[ip] = cnt - 1
+			}
+			ar.clientIPsMu.Unlock()
+		})
+	}
 }
 
 func (ar *activeRelayRule) recordTraffic(up bool, n int) {
@@ -79,12 +111,23 @@ func (ar *activeRelayRule) snapshotDeltaAndReset() (protocol.ForwardTrafficDelta
 	active := int(ar.activeConns.Load())
 	ar.clientIPsMu.Lock()
 	var ips []string
-	if len(ar.clientIPs) > 0 {
-		ips = make([]string, 0, len(ar.clientIPs))
+	if len(ar.clientIPs) > 0 || len(ar.activeClientIPs) > 0 {
+		seen := make(map[string]struct{}, len(ar.clientIPs)+len(ar.activeClientIPs))
 		for ip := range ar.clientIPs {
-			ips = append(ips, ip)
+			seen[ip] = struct{}{}
 		}
-		sort.Strings(ips)
+		for ip, cnt := range ar.activeClientIPs {
+			if cnt > 0 {
+				seen[ip] = struct{}{}
+			}
+		}
+		if len(seen) > 0 {
+			ips = make([]string, 0, len(seen))
+			for ip := range seen {
+				ips = append(ips, ip)
+			}
+			sort.Strings(ips)
+		}
 		clear(ar.clientIPs)
 	}
 	ar.clientIPsMu.Unlock()
@@ -93,6 +136,7 @@ func (ar *activeRelayRule) snapshotDeltaAndReset() (protocol.ForwardTrafficDelta
 	}
 	return protocol.ForwardTrafficDelta{
 		RuleID:        ar.rule.ID,
+		Revision:      ar.rule.Revision,
 		ChainID:       ar.rule.ChainID,
 		HopIndex:      ar.rule.HopIndex,
 		UserPackageID: ar.rule.UserPackageID,
@@ -196,6 +240,7 @@ func (e *RelayEngine) Kind() string { return EngineRelay }
 
 func sameRelayRuleSpec(a, b protocol.ForwardRule) bool {
 	if a.ID != b.ID ||
+		a.Revision != b.Revision ||
 		a.ChainID != b.ChainID ||
 		a.HopIndex != b.HopIndex ||
 		a.UserPackageID != b.UserPackageID ||
@@ -451,7 +496,8 @@ func startRelayRule(parentCtx context.Context, r protocol.ForwardRule, probeFn f
 		bucket:     limiter.NewTokenBucket(r.SpeedLimitBPS),
 		ctx:        ctx,
 		cancel:     cancel,
-		clientIPs:  make(map[string]struct{}),
+		clientIPs:       make(map[string]struct{}),
+		activeClientIPs: make(map[string]int),
 		sticky:     make(map[string]stickyEntry),
 	}
 	endPort := r.EffectiveListenPortEnd()
@@ -537,7 +583,10 @@ func (ar *activeRelayRule) handleTCPConn(client net.Conn, targetPort int) {
 		}
 	}
 
-	ar.recordClientIP(extractIPString(realSrc.String()))
+	clientIP := extractIPString(realSrc.String())
+	ar.recordClientIP(clientIP)
+	releaseClientIP := ar.acquireActiveClientIP(clientIP)
+	defer releaseClientIP()
 	targetHost := ar.pickTarget(realSrc.String())
 	upstreamAddr := net.JoinHostPort(targetHost, strconv.Itoa(targetPort))
 

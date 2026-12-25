@@ -212,9 +212,11 @@ func (l *ConnLease) Release() {
 // Registry maintains per-user rate limit policies, active connection leases,
 // online IP tables, traffic deltas, and the VisionLimiterHook bridge.
 type Registry struct {
-	mu    sync.RWMutex
-	users map[string]*userState
-	nowFn func() time.Time
+	applyMu            sync.Mutex
+	mu                 sync.RWMutex
+	users              map[string]*userState
+	lastAppliedVersion int64
+	nowFn              func() time.Time
 }
 
 // NewRegistry creates a new thread-safe Registry.
@@ -255,11 +257,35 @@ func (r *Registry) getUser(email string) *userState {
 	return r.users[email]
 }
 
+// LastAppliedVersion returns the highest accepted ratelimit policy version.
+func (r *Registry) LastAppliedVersion() int64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastAppliedVersion
+}
+
 // ApplyPolicies atomically applies a ratelimit.push payload without restarting Xray.
 func (r *Registry) ApplyPolicies(replaceAll bool, policies []protocol.UserRateLimitPolicy, remove []string) int {
+	applied, _ := r.ApplyPoliciesVersioned(0, replaceAll, policies, remove)
+	return applied
+}
+
+// ApplyPoliciesVersioned applies policies only if version is unset (0) or >= the
+// highest previously applied positive version, preventing out-of-order stale pushes
+// from overwriting newer rate limit snapshots.
+func (r *Registry) ApplyPoliciesVersioned(version int64, replaceAll bool, policies []protocol.UserRateLimitPolicy, remove []string) (applied int, accepted bool) {
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	r.mu.RLock()
+	curVer := r.lastAppliedVersion
+	r.mu.RUnlock()
+	if version > 0 && curVer > 0 && version < curVer {
+		return 0, false
+	}
+
 	now := r.nowFn()
 	seen := make(map[string]struct{}, len(policies))
-	applied := 0
 
 	for _, raw := range policies {
 		p := PolicyFromProtocol(raw)
@@ -304,7 +330,15 @@ func (r *Registry) ApplyPolicies(replaceAll bool, policies []protocol.UserRateLi
 			u.bucket.SetRate(0)
 		}
 	}
-	return applied
+
+	if version > 0 && version > curVer && (replaceAll || curVer > 0 || version == 1) {
+		r.mu.Lock()
+		if version > r.lastAppliedVersion {
+			r.lastAppliedVersion = version
+		}
+		r.mu.Unlock()
+	}
+	return applied, true
 }
 
 // RefreshExpired recalculates effective rates for users whose temp_until_unix has elapsed.

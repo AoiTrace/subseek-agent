@@ -27,7 +27,7 @@ type Config struct {
 	HeartbeatIntervalSec  int      `yaml:"heartbeat_interval_sec" json:"heartbeat_interval_sec"`
 	StatsIntervalSec      int      `yaml:"stats_interval_sec" json:"stats_interval_sec"`
 	PullIntervalSec       int      `yaml:"pull_interval_sec" json:"pull_interval_sec"`
-	XrayMode              string   `yaml:"xray_mode" json:"xray_mode"` // embedded | external
+	XrayMode              string   `yaml:"xray_mode" json:"xray_mode"` // embedded | external | disabled
 	XrayConfigPath        string   `yaml:"xray_config_path" json:"xray_config_path"`
 	XrayConfDir           string   `yaml:"xray_conf_dir" json:"xray_conf_dir"`
 	XrayBinary            string   `yaml:"xray_binary" json:"xray_binary"`
@@ -188,10 +188,14 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("backup_master_urls exceeds maximum of %d", control.MaxBackupMasterURLs)
 	}
 	if c.XrayMode == "" {
-		c.XrayMode = "embedded"
+		if !protocol.AllowsXray(c.Role) {
+			c.XrayMode = "disabled"
+		} else {
+			c.XrayMode = "embedded"
+		}
 	}
 	switch c.XrayMode {
-	case "embedded", "external":
+	case "embedded", "external", "disabled":
 	default:
 		return fmt.Errorf("invalid xray_mode %q", c.XrayMode)
 	}
@@ -241,15 +245,42 @@ func SaveAtomic(path string, cfg *Config) error {
 
 // CheckRoleGuard verifies whether the configured server role allows an action.
 func CheckRoleGuard(role, action string) error {
-	switch action {
-	case "xray.mode.switch", "xray.config.sync", "xray.start", "xray.stop", "xray.install", "xray.restart", "xray.uninstall":
-		if !protocol.AllowsXray(role) {
+	switch role {
+	case "", protocol.RoleFull:
+		return nil
+	case protocol.RoleMonitorOnly:
+		if strings.HasPrefix(action, "xray.") {
 			return fmt.Errorf("action %q is forbidden for role %q", action, role)
 		}
-	case "nginx.deploy", "nginx.install", "nginx.reload":
-		if !protocol.AllowsNginx(role) {
+		switch action {
+		case protocol.TypeRateLimitPush,
+			protocol.TypeForwardSync,
+			protocol.TypeTunnelSync,
+			protocol.TypeForwardIperf3:
 			return fmt.Errorf("action %q is forbidden for role %q", action, role)
 		}
+		return nil
+	case protocol.RoleLiteLanding:
+		if strings.HasPrefix(action, "xray.") || strings.HasPrefix(action, "nginx.") {
+			return fmt.Errorf("action %q is forbidden for role %q", action, role)
+		}
+		switch action {
+		case protocol.TypeRateLimitPush, "geodata.update":
+			return fmt.Errorf("action %q is forbidden for role %q", action, role)
+		}
+		return nil
+	default:
+		if strings.HasPrefix(action, "xray.") || strings.HasPrefix(action, "nginx.") {
+			return fmt.Errorf("action %q is forbidden for role %q", action, role)
+		}
+		switch action {
+		case protocol.TypeRateLimitPush,
+			protocol.TypeForwardSync,
+			protocol.TypeTunnelSync,
+			protocol.TypeForwardIperf3,
+			"geodata.update":
+			return fmt.Errorf("action %q is forbidden for role %q", action, role)
+		}
+		return nil
 	}
-	return nil
 }

@@ -13,10 +13,11 @@ import (
 // CounterBaseline stores the last durably reported monotonic counter snapshot
 // for an external Xray process (queried strictly with reset=false).
 type CounterBaseline struct {
-	Users     map[string][2]int64 `json:"users,omitempty"`
-	Inbounds  map[string][2]int64 `json:"inbounds,omitempty"`
-	Outbounds map[string][2]int64 `json:"outbounds,omitempty"`
-	UpdatedAt int64               `json:"updated_at,omitempty"`
+	Users         map[string][2]int64 `json:"users,omitempty"`
+	Inbounds      map[string][2]int64 `json:"inbounds,omitempty"`
+	Outbounds     map[string][2]int64 `json:"outbounds,omitempty"`
+	InstanceEpoch string              `json:"instance_epoch,omitempty"`
+	UpdatedAt     int64               `json:"updated_at,omitempty"`
 }
 
 func cloneCounterMap(in map[string][2]int64) map[string][2]int64 {
@@ -30,7 +31,7 @@ func cloneCounterMap(in map[string][2]int64) map[string][2]int64 {
 	return out
 }
 
-func computeCounterMapDelta(current, baseline map[string][2]int64) map[string][2]int64 {
+func computeCounterMapDelta(current, baseline map[string][2]int64, forceReset bool) map[string][2]int64 {
 	if len(current) == 0 {
 		return nil
 	}
@@ -39,11 +40,11 @@ func computeCounterMapDelta(current, baseline map[string][2]int64) map[string][2
 		base := baseline[k]
 		var d [2]int64
 		for dir := 0; dir < 2; dir++ {
-			if cur[dir] >= base[dir] {
-				d[dir] = cur[dir] - base[dir]
-			} else {
-				// External Xray restarted and reset counter to 0.
+			if forceReset || cur[dir] < base[dir] {
+				// External Xray restarted (detected via InstanceEpoch or counter decrease).
 				d[dir] = cur[dir]
+			} else {
+				d[dir] = cur[dir] - base[dir]
 			}
 		}
 		if d[0] > 0 || d[1] > 0 {
@@ -128,30 +129,102 @@ func (b *ExternalStatsBaseline) SetPath(path string) error {
 	return nil
 }
 
+// Snapshot returns a deep copy of the current committed baseline.
+func (b *ExternalStatsBaseline) Snapshot() CounterBaseline {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return CounterBaseline{
+		Users:         cloneCounterMap(b.state.Users),
+		Inbounds:      cloneCounterMap(b.state.Inbounds),
+		Outbounds:     cloneCounterMap(b.state.Outbounds),
+		InstanceEpoch: b.state.InstanceEpoch,
+		UpdatedAt:     b.state.UpdatedAt,
+	}
+}
+
+// SnapshotJSON encodes a CounterBaseline for unified checkpoint storage.
+func EncodeCounterBaseline(cb CounterBaseline) json.RawMessage {
+	data, err := json.Marshal(cb)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+// LoadJSON replaces the in-memory baseline from a unified checkpoint JSON blob.
+func (b *ExternalStatsBaseline) LoadJSON(raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var st CounterBaseline
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return fmt.Errorf("decode external stats baseline json: %w", err)
+	}
+	b.mu.Lock()
+	b.state = st
+	b.mu.Unlock()
+	return nil
+}
+
+// SetBaseline replaces the in-memory baseline without touching a separate file.
+// Used when the unified telemetry checkpoint owns atomic disk persistence.
+func (b *ExternalStatsBaseline) SetBaseline(next CounterBaseline) {
+	b.mu.Lock()
+	b.state = CounterBaseline{
+		Users:         cloneCounterMap(next.Users),
+		Inbounds:      cloneCounterMap(next.Inbounds),
+		Outbounds:     cloneCounterMap(next.Outbounds),
+		InstanceEpoch: next.InstanceEpoch,
+		UpdatedAt:     next.UpdatedAt,
+	}
+	b.mu.Unlock()
+}
+
 // ComputeDeltas computes non-negative deltas against the current committed baseline
-// without advancing the baseline. Call Commit only after durable queue persistence.
+// without advancing the baseline.
 func (b *ExternalStatsBaseline) ComputeDeltas(
 	users, inbounds, outbounds map[string][2]int64,
+) (userDeltas, inboundDeltas, outboundDeltas map[string][2]int64, next CounterBaseline) {
+	return b.ComputeDeltasWithEpoch(users, inbounds, outbounds, "")
+}
+
+// ComputeDeltasWithEpoch computes non-negative deltas against the current committed
+// baseline while using curEpoch ("<pid>:<starttime>") to detect restarts even when
+// new readings exceed the old baseline inside the first sampling window.
+func (b *ExternalStatsBaseline) ComputeDeltasWithEpoch(
+	users, inbounds, outbounds map[string][2]int64,
+	curEpoch string,
 ) (userDeltas, inboundDeltas, outboundDeltas map[string][2]int64, next CounterBaseline) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	userDeltas = computeCounterMapDelta(users, b.state.Users)
-	inboundDeltas = computeCounterMapDelta(inbounds, b.state.Inbounds)
-	outboundDeltas = computeCounterMapDelta(outbounds, b.state.Outbounds)
+	curEpoch = strings.TrimSpace(curEpoch)
+	restarted := curEpoch != "" && b.state.InstanceEpoch != "" && curEpoch != b.state.InstanceEpoch
+	nextEpoch := curEpoch
+	if nextEpoch == "" {
+		nextEpoch = b.state.InstanceEpoch
+	}
+
+	userDeltas = computeCounterMapDelta(users, b.state.Users, restarted)
+	inboundDeltas = computeCounterMapDelta(inbounds, b.state.Inbounds, restarted)
+	outboundDeltas = computeCounterMapDelta(outbounds, b.state.Outbounds, restarted)
 	next = CounterBaseline{
-		Users:     cloneCounterMap(users),
-		Inbounds:  cloneCounterMap(inbounds),
-		Outbounds: cloneCounterMap(outbounds),
-		UpdatedAt: time.Now().UTC().Unix(),
+		Users:         cloneCounterMap(users),
+		Inbounds:      cloneCounterMap(inbounds),
+		Outbounds:     cloneCounterMap(outbounds),
+		InstanceEpoch: nextEpoch,
+		UpdatedAt:     time.Now().UTC().Unix(),
 	}
 	return userDeltas, inboundDeltas, outboundDeltas, next
 }
 
-// Changed reports whether next differs from the currently committed counter maps.
+// Changed reports whether next differs from the currently committed counter maps or instance epoch.
 func (b *ExternalStatsBaseline) Changed(next CounterBaseline) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if next.InstanceEpoch != "" && next.InstanceEpoch != b.state.InstanceEpoch {
+		return true
+	}
 	return !counterMapsEqual(b.state.Users, next.Users) ||
 		!counterMapsEqual(b.state.Inbounds, next.Inbounds) ||
 		!counterMapsEqual(b.state.Outbounds, next.Outbounds)
@@ -164,10 +237,11 @@ func (b *ExternalStatsBaseline) Commit(next CounterBaseline) error {
 	defer b.mu.Unlock()
 
 	snap := CounterBaseline{
-		Users:     cloneCounterMap(next.Users),
-		Inbounds:  cloneCounterMap(next.Inbounds),
-		Outbounds: cloneCounterMap(next.Outbounds),
-		UpdatedAt: next.UpdatedAt,
+		Users:         cloneCounterMap(next.Users),
+		Inbounds:      cloneCounterMap(next.Inbounds),
+		Outbounds:     cloneCounterMap(next.Outbounds),
+		InstanceEpoch: next.InstanceEpoch,
+		UpdatedAt:     next.UpdatedAt,
 	}
 	if snap.UpdatedAt == 0 {
 		snap.UpdatedAt = time.Now().UTC().Unix()

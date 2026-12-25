@@ -260,49 +260,51 @@ func TestStatsQueueCoalescesWithoutDroppingHeadOnCountAndByteCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Mark r1 and r2 as currently in-flight.
+	// Mark r1 and r2 as currently in-flight & frozen (persisted before send).
 	cli.statsMu.Lock()
+	for i := range cli.pendingItems {
+		cli.pendingItems[i].EverSent = true
+		cli.pendingItems[i].Frozen = true
+	}
 	cli.inFlight[r1.ReportID] = &wsInFlightEntry{sentAt: time.Now(), nextRetryAt: time.Now().Add(time.Minute)}
 	cli.inFlight[r2.ReportID] = &wsInFlightEntry{sentAt: time.Now(), nextRetryAt: time.Now().Add(time.Minute)}
 	cli.statsMu.Unlock()
 
-	// r3 and r4 arrive while queue is at cap and r1/r2 are in-flight.
-	for i, up := range []int64{500, 700} {
-		if _, err := cli.EnqueueStats(&protocol.StatsReportPayload{
-			WindowStart: now - 20 + int64(i*10), WindowEnd: now - 10 + int64(i*10),
-			UserDeltas:    []protocol.UserTrafficDelta{{Email: "alice", InboundTag: "in1", UpBytes: up, DownBytes: 100, PeakUpBPS: int64(30 + i*10)}},
-			InboundDeltas: []protocol.InboundTrafficDelta{{Tag: "in1", UpBytes: up, DownBytes: 100}},
-			ForwardDeltas: []protocol.ForwardTrafficDelta{{RuleID: "f1", UpBytes: 10, DownBytes: 20}},
-			NICDelta:      protocol.NICDelta{Rx: 5, Tx: 6},
-		}); err != nil {
-			t.Fatal(err)
-		}
+	// r3 arrives while queue is strictly at MaxPendingStats=2 and all items are frozen:
+	// MUST return ErrStatsQueueFull without exceeding MaxPendingStats or mutating r1/r2!
+	_, bpErr := cli.EnqueueStats(&protocol.StatsReportPayload{
+		WindowStart: now - 20, WindowEnd: now - 10,
+		UserDeltas:    []protocol.UserTrafficDelta{{Email: "alice", InboundTag: "in1", UpBytes: 500, DownBytes: 100, PeakUpBPS: 30}},
+		InboundDeltas: []protocol.InboundTrafficDelta{{Tag: "in1", UpBytes: 500, DownBytes: 100}},
+		ForwardDeltas: []protocol.ForwardTrafficDelta{{RuleID: "f1", UpBytes: 10, DownBytes: 20}},
+		NICDelta:      protocol.NICDelta{Rx: 5, Tx: 6},
+	})
+	if bpErr == nil {
+		t.Fatal("expected backpressure error when count cap reached and tail is frozen")
 	}
 
 	snap := cli.snapshotPendingStats()
-	if snap[0].ReportID != r1.ReportID {
-		t.Fatalf("oldest unacked report r1 was dropped! got head=%s want=%s", snap[0].ReportID, r1.ReportID)
+	if snap[0].ReportID != r1.ReportID || snap[1].ReportID != r2.ReportID {
+		t.Fatalf("frozen unacked reports were mutated or dropped! got=%+v", snap)
 	}
-	if len(snap) != 3 {
-		t.Fatalf("expected 2 in-flight + 1 coalescing overflow slot = 3 items, got %d", len(snap))
-	}
-	var totalUp, totalDown, totalRx, totalTx, maxPeak int64
-	for _, s := range snap {
-		for _, u := range s.UserDeltas {
-			totalUp += u.UpBytes
-			totalDown += u.DownBytes
-			if u.PeakUpBPS > maxPeak {
-				maxPeak = u.PeakUpBPS
-			}
-		}
-		totalRx += s.NICDelta.Rx
-		totalTx += s.NICDelta.Tx
-	}
-	if totalUp != 1600 || totalDown != 800 || maxPeak != 40 || totalRx != 14 || totalTx != 18 {
-		t.Fatalf("lost bytes on count-cap coalescing: up=%d down=%d peak=%d rx=%d tx=%d", totalUp, totalDown, maxPeak, totalRx, totalTx)
+	if len(snap) != 2 {
+		t.Fatalf("expected strict count cap len=2, got %d", len(snap))
 	}
 
-	// 2. Byte cap coalescing.
+	// Ack r1 -> frees one slot -> r3 enqueues cleanly with zero loss!
+	cli.ackStats(r1.ReportID)
+	if _, err := cli.EnqueueStats(&protocol.StatsReportPayload{
+		WindowStart: now - 20, WindowEnd: now - 10,
+		UserDeltas: []protocol.UserTrafficDelta{{Email: "alice", InboundTag: "in1", UpBytes: 500, DownBytes: 100, PeakUpBPS: 30}},
+		NICDelta:   protocol.NICDelta{Rx: 5, Tx: 6},
+	}); err != nil {
+		t.Fatalf("expected enqueue to succeed after ACK freed slot, got %v", err)
+	}
+	if cli.PendingStatsCount() != 2 {
+		t.Fatalf("expected 2 queued items after r1 ack + r3 enqueue, got %d", cli.PendingStatsCount())
+	}
+
+	// 2. Byte cap strictly enforced without mutating frozen b1.
 	cliByte, err := NewClient(ClientConfig{
 		ServerID:             1,
 		Token:                "t",
@@ -310,7 +312,7 @@ func TestStatsQueueCoalescesWithoutDroppingHeadOnCountAndByteCap(t *testing.T) {
 		Mode:                 "ws",
 		MasterURL:            "http://127.0.0.1:1",
 		MaxPendingStats:      100,
-		MaxPendingStatsBytes: 280,
+		MaxPendingStatsBytes: 380,
 		OnError: func(e error) {
 			errMu.Lock()
 			errs = append(errs, e.Error())
@@ -328,32 +330,26 @@ func TestStatsQueueCoalescesWithoutDroppingHeadOnCountAndByteCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	cliByte.statsMu.Lock()
+	cliByte.pendingItems[0].EverSent = true
+	cliByte.pendingItems[0].Frozen = true
 	cliByte.inFlight[b1.ReportID] = &wsInFlightEntry{sentAt: time.Now(), nextRetryAt: time.Now().Add(time.Minute)}
 	cliByte.statsMu.Unlock()
 
 	for _, up := range []int64{222, 333, 444} {
-		if _, err := cliByte.EnqueueStats(&protocol.StatsReportPayload{
+		_, err := cliByte.EnqueueStats(&protocol.StatsReportPayload{
 			WindowStart: now - 20, WindowEnd: now - 10,
 			UserDeltas: []protocol.UserTrafficDelta{{Email: "very-long-user-email-1@subseek.example", InboundTag: "vless-1x", UpBytes: up}},
-		}); err != nil {
-			t.Fatal(err)
+		})
+		if err == nil {
+			t.Fatalf("expected byte-cap backpressure error for up=%d", up)
+		}
+		if cliByte.PendingStatsBytes() > 380 {
+			t.Fatalf("byte cap exceeded: %d > 380", cliByte.PendingStatsBytes())
 		}
 	}
 	bsnap := cliByte.snapshotPendingStats()
-	if bsnap[0].ReportID != b1.ReportID {
-		t.Fatalf("byte cap dropped head report b1!")
-	}
-	if len(bsnap) != 2 {
-		t.Fatalf("expected byte cap to coalesce into 1 overflow slot (total len=2), got %d", len(bsnap))
-	}
-	var bTotal int64
-	for _, s := range bsnap {
-		for _, u := range s.UserDeltas {
-			bTotal += u.UpBytes
-		}
-	}
-	if bTotal != 1110 {
-		t.Fatalf("expected exact 1110 bytes preserved under byte cap, got %d", bTotal)
+	if len(bsnap) != 1 || bsnap[0].ReportID != b1.ReportID || bsnap[0].UserDeltas[0].UpBytes != 111 {
+		t.Fatalf("byte cap mutated or dropped frozen b1: %+v", bsnap)
 	}
 
 	errMu.Lock()
@@ -401,8 +397,10 @@ func TestStatsQueueReadOnlyDiskError(t *testing.T) {
 	if eqErr == nil {
 		t.Fatal("expected explicit error when queue path cannot be persisted")
 	}
-	if cli.PendingStatsCount() != 0 {
-		t.Fatalf("expected failed EnqueueStats rolled back from memory, got pending=%d", cli.PendingStatsCount())
+	// Under C3-02, already-sampled report stays in memory with dirty=true (never dropped!)
+	// until disk recovers and persists atomically before any network send.
+	if cli.PendingStatsCount() != 1 || !cli.CheckpointDirty() {
+		t.Fatalf("expected dirty report retained in memory on disk error, got pending=%d dirty=%v", cli.PendingStatsCount(), cli.CheckpointDirty())
 	}
 	errMu.Lock()
 	defer errMu.Unlock()

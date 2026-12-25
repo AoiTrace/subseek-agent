@@ -22,7 +22,7 @@ func AllowsXray(role string) bool {
 
 // AllowsNginx reports whether the role permits managing Nginx site configs.
 func AllowsNginx(role string) bool {
-	return role == "" || role == RoleFull
+	return role == "" || role == RoleFull || role == RoleMonitorOnly
 }
 
 // MaxProbeConcurrency returns the max Reality SNI probe concurrency allowed for the role.
@@ -108,6 +108,36 @@ func (f FlexInt64) MarshalJSON() ([]byte, error) {
 	return strconv.AppendInt(nil, int64(f), 10), nil
 }
 
+// FlexString decodes a JSON string, null (""), or legacy JSON number (e.g. 42 -> "42"),
+// and always marshals as a JSON string.
+type FlexString string
+
+func (f *FlexString) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*f = ""
+		return nil
+	}
+	if strings.HasPrefix(s, `"`) {
+		var str string
+		if err := json.Unmarshal(data, &str); err != nil {
+			return err
+		}
+		*f = FlexString(str)
+		return nil
+	}
+	var num json.Number
+	if err := json.Unmarshal(data, &num); err != nil {
+		return fmt.Errorf("invalid FlexString %q: %w", s, err)
+	}
+	*f = FlexString(num.String())
+	return nil
+}
+
+func (f FlexString) MarshalJSON() ([]byte, error) {
+	return json.Marshal(string(f))
+}
+
 // ProxyProtocolMode decodes JSON bool (true->"v2", false->"") or string ("v1"/"v2"/"").
 type ProxyProtocolMode string
 
@@ -185,6 +215,7 @@ func DecodePayload[T any](env Envelope) (T, error) {
 // AgentRegisterPayload matches Master agent.register schema.
 type AgentRegisterPayload struct {
 	AgentVersion  string   `json:"agent_version"`
+	BootID        string   `json:"boot_id,omitempty"`
 	Role          string   `json:"role"`
 	XrayMode      string   `json:"xray_mode"`
 	XrayVersion   string   `json:"xray_version"`
@@ -241,6 +272,7 @@ type SystemMetrics struct {
 
 // AgentHeartbeatPayload matches Master's flat HeartbeatPayload schema.
 type AgentHeartbeatPayload struct {
+	BootID        string  `json:"boot_id,omitempty"`
 	UptimeSec     int64   `json:"uptime_sec"`
 	CPUPct        float64 `json:"cpu_pct"`
 	MemUsed       uint64  `json:"mem_used"`
@@ -252,6 +284,8 @@ type AgentHeartbeatPayload struct {
 	NICTxBytes    uint64  `json:"nic_tx_bytes"`
 	XrayRunning   bool    `json:"xray_running"`
 	XrayMode      string  `json:"xray_mode"`
+	AgentVersion  string  `json:"agent_version,omitempty"`
+	XrayVersion   string  `json:"xray_version,omitempty"`
 	ConfigVersion int64   `json:"config_version"`
 	ConfigHash    string  `json:"config_hash,omitempty"`
 	ActiveConns   int     `json:"active_conns"`
@@ -288,6 +322,7 @@ type InboundTrafficDelta struct {
 // ForwardTrafficDelta holds per-rule incremental forwarding metrics for 8-dim accounting.
 type ForwardTrafficDelta struct {
 	RuleID        string   `json:"rule_id"`
+	Revision      int64    `json:"revision,omitempty"`
 	ChainID       string   `json:"chain_id,omitempty"`
 	HopIndex      int      `json:"hop_index,omitempty"`
 	UserPackageID int64    `json:"user_package_id,omitempty"`
@@ -347,6 +382,7 @@ type XrayModeSwitchResultPayload struct {
 	ActiveMode   string `json:"active_mode"`
 	MergedFiles  int    `json:"merged_files,omitempty"`
 	GeoDataReady bool   `json:"geodata_ready"`
+	NeedFullSync bool   `json:"need_full_sync,omitempty"`
 	Error        string `json:"error,omitempty"`
 }
 
@@ -562,7 +598,7 @@ type NginxFileSpec struct {
 
 // NginxDeployPayload matches Master nginx.deploy schema.
 type NginxDeployPayload struct {
-	SiteID          int64           `json:"site_id,omitempty"`
+	SiteID          FlexString      `json:"site_id,omitempty"`
 	Domain          string          `json:"domain"`
 	ConfigContent   string          `json:"config_content,omitempty"`
 	CertPEM         string          `json:"cert_pem,omitempty"`
@@ -580,8 +616,8 @@ type NginxDeployPayload struct {
 
 // NginxDeployResultPayload reports deploy/rollback status.
 type NginxDeployResultPayload struct {
-	OK         bool   `json:"ok"`
-	SiteID     int64  `json:"site_id,omitempty"`
+	OK         bool       `json:"ok"`
+	SiteID     FlexString `json:"site_id,omitempty"`
 	RolledBack bool   `json:"rolled_back,omitempty"`
 	Output     string `json:"output,omitempty"`
 	Error      string `json:"error,omitempty"`
@@ -590,6 +626,7 @@ type NginxDeployResultPayload struct {
 // ForwardRule specifies a single port-forwarding rule or port range mapping.
 type ForwardRule struct {
 	ID                  string            `json:"id"`
+	Revision            int64             `json:"revision,omitempty"`
 	ChainID             string            `json:"chain_id,omitempty"`
 	HopIndex            int               `json:"hop_index,omitempty"`
 	UserPackageID       int64             `json:"user_package_id,omitempty"`

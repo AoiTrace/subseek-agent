@@ -140,7 +140,8 @@ func ruleTargets(r protocol.ForwardRule) []string {
 }
 
 func ruleRequiresRelay(r protocol.ForwardRule) bool {
-	return r.EffectiveRealIPMode() != "" ||
+	return r.UserPackageID > 0 ||
+		r.EffectiveRealIPMode() != "" ||
 		r.AcceptProxyProtocol ||
 		r.UOAEnabled ||
 		r.MaxConns > 0 ||

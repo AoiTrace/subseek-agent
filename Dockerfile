@@ -4,7 +4,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.2.0
+ARG VERSION=0.1.0
 
 WORKDIR /src
 

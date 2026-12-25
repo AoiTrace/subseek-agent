@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -32,12 +34,15 @@ var Version = "0.1.0"
 
 type agentRuntime struct {
 	mu          sync.Mutex
+	sampleMu    sync.Mutex
 	windowStart time.Time
 
 	cfg         *config.Config
 	registry    *limiter.Registry
 	xrayCtrl    *xray.Controller
+	embBaseline *xray.ExternalStatsBaseline
 	extBaseline *xray.ExternalStatsBaseline
+	extSeeded   bool
 	nginxDep    *nginx.Deployer
 	fwdMgr     *forward.Manager
 	tunnelMgr  *tunnel.Manager
@@ -54,11 +59,13 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 	reg := limiter.NewRegistry()
 	ext := xray.NewExternalManager(cfg.XrayServiceName, cfg.XrayBinary, cfg.XrayConfDir, cfg.XrayAPIAddr)
 	xrayCtrl := xray.NewController(cfg.XrayMode, reg, ext, cfg.GeoDataDir, cfg.GeoIPURL, cfg.GeoSiteURL)
+	// Legacy StatsBaselinePath is read only for one-time migration into the unified checkpoint.
 	extBaseline, berr := xray.NewExternalStatsBaseline(cfg.StatsBaselinePath)
 	if berr != nil {
-		log.Printf("subseek-agent: load external stats baseline failed: %v", berr)
+		log.Printf("subseek-agent: load legacy external stats baseline failed: %v", berr)
 		extBaseline, _ = xray.NewExternalStatsBaseline("")
 	}
+	embBaseline, _ := xray.NewExternalStatsBaseline("")
 	nginxDep := nginx.NewDeployer(cfg.NginxConfDir, cfg.NginxCertDir, cfg.NginxBin)
 	fwdMgr := forward.NewManager(cfg.ForwardEngine)
 	tunnelMgr := tunnel.NewManager()
@@ -77,11 +84,12 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 		NginxBin:        cfg.NginxBin,
 		XrayCtrl:        xrayCtrl,
 	}
-	return &agentRuntime{
+	rt := &agentRuntime{
 		windowStart: time.Now().UTC(),
 		cfg:         cfg,
 		registry:    reg,
 		xrayCtrl:    xrayCtrl,
+		embBaseline: embBaseline,
 		extBaseline: extBaseline,
 		nginxDep:    nginxDep,
 		fwdMgr:      fwdMgr,
@@ -93,13 +101,76 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 		opsExec:     opsExec,
 		logBuf:      ops.NewLogBuffer(ops.DefaultLogBufferCapacity),
 	}
+	xrayCtrl.SetBeforeRuntimeStop(rt.drainBeforeRuntimeStop)
+	return rt
+}
+
+func (a *agentRuntime) drainBeforeRuntimeStop() {
+	if a.client != nil {
+		_ = a.collectAndEnqueueStatsWithClient(a.client)
+	}
 }
 
 func (a *agentRuntime) serverID() int64 {
 	if a.client != nil {
 		return a.client.ServerID()
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return a.cfg.ServerID
+}
+
+func (a *agentRuntime) role() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cfg.Role
+}
+
+func (a *agentRuntime) xrayVersion(ctx context.Context) string {
+	return a.xrayCtrl.RuntimeVersion(ctx)
+}
+
+func (a *agentRuntime) applyDynamicAck(ctx context.Context, info control.RegisterAckInfo) {
+	a.mu.Lock()
+	if info.ServerID > 0 {
+		a.cfg.ServerID = info.ServerID
+	}
+	if info.Role != "" {
+		a.cfg.Role = info.Role
+	}
+	effectiveRole := a.cfg.Role
+	disableXray := info.XrayMode == xray.ModeDisabled || (info.Role != "" && !protocol.AllowsXray(info.Role))
+	if disableXray {
+		a.cfg.XrayMode = xray.ModeDisabled
+	}
+	a.mu.Unlock()
+
+	if info.Role != "" && a.opsExec != nil {
+		a.opsExec.SetRole(info.Role)
+	}
+
+	if disableXray {
+		if err := a.xrayCtrl.Disable(ctx); err != nil {
+			log.Printf("subseek-agent: disable xray failed: %v", err)
+		}
+		if a.client != nil {
+			a.client.SetConfigVersion(0)
+		}
+		return
+	}
+
+	if (info.XrayMode == xray.ModeEmbedded || info.XrayMode == xray.ModeExternal) &&
+		protocol.AllowsXray(effectiveRole) &&
+		a.xrayCtrl.Mode() == xray.ModeDisabled {
+		if a.xrayCtrl.EnsureActiveMode(info.XrayMode) {
+			a.mu.Lock()
+			a.cfg.XrayMode = info.XrayMode
+			a.mu.Unlock()
+			if a.client != nil {
+				a.client.SetConfigVersion(0)
+			}
+		}
+	}
 }
 
 func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope) (*protocol.Envelope, error) {
@@ -114,7 +185,7 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 
 	switch env.Type {
 	case protocol.TypeXrayModeSwitch:
-		if err := config.CheckRoleGuard(a.cfg.Role, env.Type); err != nil {
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
 			return reply(protocol.TypeXrayModeSwitchResult, protocol.XrayModeSwitchResultPayload{
 				OK:         false,
 				ActiveMode: a.xrayCtrl.Mode(),
@@ -128,7 +199,7 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeXrayModeSwitchResult, a.xrayCtrl.SwitchMode(ctx, req))
 
 	case protocol.TypeXrayConfigSync:
-		if err := config.CheckRoleGuard(a.cfg.Role, env.Type); err != nil {
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
 			return reply(protocol.TypeXrayConfigSyncResult, protocol.XrayConfigSyncResultPayload{OK: false, Error: err.Error()})
 		}
 		req, err := protocol.DecodePayload[protocol.XrayConfigSyncPayload](env)
@@ -142,6 +213,9 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeXrayConfigSyncResult, res)
 
 	case protocol.TypeXrayInboundsScan:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeXrayInboundsScanRes, protocol.XrayInboundsScanResultPayload{OK: false, Error: err.Error()})
+		}
 		req, err := protocol.DecodePayload[protocol.XrayInboundsScanPayload](env)
 		if err != nil {
 			return reply(protocol.TypeXrayInboundsScanRes, protocol.XrayInboundsScanResultPayload{OK: false, Error: err.Error()})
@@ -149,23 +223,34 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeXrayInboundsScanRes, a.xrayCtrl.ScanInbounds(ctx, req))
 
 	case protocol.TypeRateLimitPush:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeRateLimitAck, protocol.RateLimitAckPayload{OK: false, Error: err.Error()})
+		}
 		req, err := protocol.DecodePayload[protocol.RateLimitPushPayload](env)
 		if err != nil {
 			return reply(protocol.TypeRateLimitAck, protocol.RateLimitAckPayload{OK: false, Error: err.Error()})
 		}
-		applied := a.registry.ApplyPolicies(req.ReplaceAll, req.EffectiveUsers(), req.EffectiveRemove())
+		applied, accepted := a.registry.ApplyPoliciesVersioned(req.Version, req.ReplaceAll, req.EffectiveUsers(), req.EffectiveRemove())
+		if !accepted {
+			curVer := a.registry.LastAppliedVersion()
+			log.Printf("subseek-agent: ignored stale ratelimit.push v%d < current v%d", req.Version, curVer)
+			return reply(protocol.TypeRateLimitAck, protocol.RateLimitAckPayload{OK: true, Version: curVer, Applied: 0})
+		}
 		return reply(protocol.TypeRateLimitAck, protocol.RateLimitAckPayload{OK: true, Version: req.Version, Applied: applied})
 
 	case protocol.TypeRealityProbe:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeRealityProbeResult, protocol.RealityProbeResultPayload{Error: err.Error()})
+		}
 		req, err := protocol.DecodePayload[protocol.RealityProbePayload](env)
 		if err != nil {
 			return reply(protocol.TypeRealityProbeResult, protocol.RealityProbeResultPayload{Error: err.Error()})
 		}
-		res := a.prober.ProbeAll(ctx, req, protocol.MaxProbeConcurrency(a.cfg.Role))
+		res := a.prober.ProbeAll(ctx, req, protocol.MaxProbeConcurrency(a.role()))
 		return reply(protocol.TypeRealityProbeResult, res)
 
 	case protocol.TypeNginxDeploy:
-		if err := config.CheckRoleGuard(a.cfg.Role, env.Type); err != nil {
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
 			return reply(protocol.TypeNginxDeployResult, protocol.NginxDeployResultPayload{OK: false, Error: err.Error()})
 		}
 		req, err := protocol.DecodePayload[protocol.NginxDeployPayload](env)
@@ -175,6 +260,9 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeNginxDeployResult, a.nginxDep.Deploy(ctx, req))
 
 	case protocol.TypeForwardSync:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeForwardSyncResult, protocol.ForwardStatusPayload{OK: false, Error: err.Error()})
+		}
 		req, err := protocol.DecodePayload[protocol.ForwardSyncPayload](env)
 		if err != nil {
 			return reply(protocol.TypeForwardSyncResult, protocol.ForwardStatusPayload{OK: false, Error: err.Error()})
@@ -182,6 +270,9 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeForwardSyncResult, a.fwdMgr.Sync(ctx, req))
 
 	case protocol.TypeTunnelSync:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeTunnelSyncResult, protocol.TunnelSyncResultPayload{OK: false, ActiveServers: []string{}, ConnectedClients: []string{}, Error: err.Error()})
+		}
 		req, err := protocol.DecodePayload[protocol.TunnelSyncPayload](env)
 		if err != nil {
 			return reply(protocol.TypeTunnelSyncResult, protocol.TunnelSyncResultPayload{OK: false, ActiveServers: []string{}, ConnectedClients: []string{}, Error: err.Error()})
@@ -189,6 +280,9 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeTunnelSyncResult, a.tunnelMgr.Sync(ctx, req))
 
 	case protocol.TypeForwardHopProbe:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeForwardHopProbeRes, protocol.ForwardHopProbeResultPayload{})
+		}
 		req, err := protocol.DecodePayload[protocol.ForwardHopProbePayload](env)
 		if err != nil {
 			return reply(protocol.TypeForwardHopProbeRes, protocol.ForwardHopProbeResultPayload{})
@@ -196,6 +290,9 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeForwardHopProbeRes, linktest.ProbeHops(ctx, req))
 
 	case protocol.TypeForwardIperf3:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeForwardIperf3Result, protocol.ForwardIperf3ResultPayload{OK: false, Error: err.Error()})
+		}
 		req, err := protocol.DecodePayload[protocol.ForwardIperf3Payload](env)
 		if err != nil {
 			return reply(protocol.TypeForwardIperf3Result, protocol.ForwardIperf3ResultPayload{OK: false, Error: err.Error()})
@@ -203,6 +300,9 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeForwardIperf3Result, a.linkSvc.Handle(ctx, req))
 
 	case protocol.TypeProbeNetcheck:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeProbeNetcheckResult, protocol.ProbeNetcheckResultPayload{Error: err.Error()})
+		}
 		req, err := protocol.DecodePayload[protocol.ProbeNetcheckPayload](env)
 		if err != nil {
 			return reply(protocol.TypeProbeNetcheckResult, protocol.ProbeNetcheckResultPayload{Error: err.Error()})
@@ -210,6 +310,9 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		return reply(protocol.TypeProbeNetcheckResult, a.netChecker.Run(ctx, req))
 
 	case protocol.TypeAgentLogs:
+		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
+			return reply(protocol.TypeAgentLogsResult, protocol.AgentLogsResultPayload{OK: false, Lines: []protocol.AgentLogEntry{}, Error: err.Error()})
+		}
 		req, err := protocol.DecodePayload[protocol.AgentLogsPayload](env)
 		if err != nil {
 			return reply(protocol.TypeAgentLogsResult, protocol.AgentLogsResultPayload{OK: false, Lines: []protocol.AgentLogEntry{}, Error: err.Error()})
@@ -243,32 +346,62 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 }
 
 func (a *agentRuntime) capabilities() []string {
+	role := a.role()
 	caps := []string{
 		"stats",
-		"forward",
-		"forward.uoa",
-		"forward.proxy_protocol",
-		"forward.toa",
-		"tunnel",
 		"linktest.hop_probe",
-		"linktest.iperf3",
 		"probe",
 		"probe.netcheck",
 		"ops.whitelist",
 		"agent.logs",
 	}
-	if protocol.AllowsXray(a.cfg.Role) {
-		caps = append(caps, "xray.embedded", "xray.external", "xray.switch", "ratelimit.vision", "nginx.deploy")
+	if config.CheckRoleGuard(role, protocol.TypeForwardSync) == nil {
+		caps = append(caps, "forward", "forward.uoa", "forward.proxy_protocol", "forward.toa")
+	}
+	if config.CheckRoleGuard(role, protocol.TypeTunnelSync) == nil {
+		caps = append(caps, "tunnel")
+	}
+	if config.CheckRoleGuard(role, protocol.TypeForwardIperf3) == nil {
+		caps = append(caps, "linktest.iperf3")
+	}
+	if protocol.AllowsNginx(role) {
+		caps = append(caps, "nginx.deploy")
+	}
+	if protocol.AllowsXray(role) {
+		caps = append(caps, "xray.embedded", "xray.external", "xray.switch", "ratelimit.vision")
 	}
 	return caps
 }
 
-func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
-	rep, _, _, _ := a.buildStatsReportWithBaseline()
-	return rep
+type sampledStats struct {
+	report      *protocol.StatsReportPayload
+	embReadOK   bool
+	embNextBase xray.CounterBaseline
+	extReadOK   bool
+	extNextBase xray.CounterBaseline
+	extChanged  bool
 }
 
-func (a *agentRuntime) buildStatsReportWithBaseline() (*protocol.StatsReportPayload, bool, xray.CounterBaseline, bool) {
+func (a *agentRuntime) seedExternalBaselineFromClient(cli *control.Client) {
+	if cli == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.extSeeded {
+		a.mu.Unlock()
+		return
+	}
+	a.extSeeded = true
+	a.mu.Unlock()
+
+	if raw := cli.ExternalBaseline(); len(raw) > 0 {
+		if err := a.extBaseline.LoadJSON(raw); err != nil {
+			log.Printf("subseek-agent: load unified checkpoint external baseline failed: %v", err)
+		}
+	}
+}
+
+func (a *agentRuntime) sampleStats() sampledStats {
 	now := time.Now().UTC()
 	a.mu.Lock()
 	winStart := a.windowStart.Unix()
@@ -277,29 +410,39 @@ func (a *agentRuntime) buildStatsReportWithBaseline() (*protocol.StatsReportPayl
 
 	userDeltas := a.registry.SnapshotAndReset(now)
 	var inboundDeltas []protocol.InboundTrafficDelta
-	var (
-		extReadOK bool
-		nextBase  xray.CounterBaseline
-		changed   bool
-	)
+
+	var ss sampledStats
 
 	if a.xrayCtrl.Mode() == xray.ModeEmbedded && a.xrayCtrl.Embedded().IsRunning() {
-		traffic, inbTraffic, online := a.xrayCtrl.Embedded().ReadAllStats(true)
-		userDeltas = mergeStatsUserDeltas(userDeltas, traffic, online)
-		if len(inbTraffic) > 0 {
-			inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(inbTraffic))
-			for tag, td := range inbTraffic {
+		emb := a.xrayCtrl.Embedded()
+		// Non-destructive read paired with in-memory generation-tracked baseline.
+		traffic, inbTraffic, online := emb.ReadAllStats(false)
+		curEpoch := strconv.FormatUint(emb.Generation(), 10)
+		uDelta, iDelta, _, nb := a.embBaseline.ComputeDeltasWithEpoch(traffic, inbTraffic, nil, curEpoch)
+		ss.embReadOK = true
+		ss.embNextBase = nb
+
+		if len(uDelta) > 0 || len(online) > 0 {
+			userDeltas = mergeStatsUserDeltas(userDeltas, uDelta, online)
+		}
+		if len(iDelta) > 0 {
+			inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(iDelta))
+			for tag, td := range iDelta {
 				inboundDeltas = append(inboundDeltas, protocol.InboundTrafficDelta{
 					Tag:       tag,
 					UpBytes:   td[0],
 					DownBytes: td[1],
 				})
 			}
+			sort.Slice(inboundDeltas, func(i, j int) bool {
+				return inboundDeltas[i].Tag < inboundDeltas[j].Tag
+			})
 		}
 	} else if a.xrayCtrl.Mode() == xray.ModeExternal && a.xrayCtrl.External() != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		ext := a.xrayCtrl.External()
-		// Strictly non-destructive reads (reset=false) paired with persistent monotonic baselines.
+		// Strictly non-destructive reads (reset=false) paired with unified checkpoint monotonic baselines + InstanceEpoch.
+		curEpoch := ext.QueryInstanceEpoch(ctx)
 		userTotals, uerr := ext.QueryUserStats(ctx, false)
 		inbTotals, ierr := ext.QueryInboundStats(ctx, false)
 		outTotals, outErr := ext.QueryOutboundStats(ctx, false)
@@ -320,10 +463,11 @@ func (a *agentRuntime) buildStatsReportWithBaseline() (*protocol.StatsReportPayl
 		}
 
 		if uerr == nil && ierr == nil && outErr == nil {
-			extReadOK = true
-			uDelta, iDelta, _, nb := a.extBaseline.ComputeDeltas(userTotals, inbTotals, outTotals)
-			nextBase = nb
-			changed = a.extBaseline.Changed(nb)
+			uDelta, iDelta, _, nb := a.extBaseline.ComputeDeltasWithEpoch(userTotals, inbTotals, outTotals, curEpoch)
+			ss.extReadOK = true
+			ss.extNextBase = nb
+			ss.extChanged = a.extBaseline.Changed(nb)
+
 			if len(uDelta) > 0 || len(online) > 0 {
 				userDeltas = mergeStatsUserDeltas(userDeltas, uDelta, online)
 			}
@@ -346,7 +490,7 @@ func (a *agentRuntime) buildStatsReportWithBaseline() (*protocol.StatsReportPayl
 	}
 
 	metrics := a.collector.Collect()
-	return &protocol.StatsReportPayload{
+	ss.report = &protocol.StatsReportPayload{
 		WindowStart:   winStart,
 		WindowEnd:     now.Unix(),
 		UserDeltas:    userDeltas,
@@ -356,21 +500,84 @@ func (a *agentRuntime) buildStatsReportWithBaseline() (*protocol.StatsReportPayl
 			Rx: metrics.NICDeltaRx,
 			Tx: metrics.NICDeltaTx,
 		},
-	}, extReadOK, nextBase, changed
+	}
+	return ss
+}
+
+func (a *agentRuntime) buildStatsReport() *protocol.StatsReportPayload {
+	ss := a.sampleStats()
+	if ss.embReadOK {
+		a.embBaseline.SetBaseline(ss.embNextBase)
+	}
+	if ss.extReadOK && ss.extChanged {
+		a.extBaseline.SetBaseline(ss.extNextBase)
+	}
+	return ss.report
+}
+
+func hasStatsContent(p *protocol.StatsReportPayload) bool {
+	if p == nil {
+		return false
+	}
+	return len(p.UserDeltas) > 0 ||
+		len(p.InboundDeltas) > 0 ||
+		len(p.ForwardDeltas) > 0 ||
+		p.NICDelta.Rx != 0 ||
+		p.NICDelta.Tx != 0
+}
+
+// collectAndEnqueueStatsWithClient always samples deltas under sampleMu, merges them
+// in-place into the single O(active keys) TelemetryCheckpoint.StagedReport slot,
+// advances baselines atomically with StagedReport, and drains into pendingItems as budget permits.
+func (a *agentRuntime) collectAndEnqueueStatsWithClient(cli *control.Client) error {
+	if cli == nil {
+		return nil
+	}
+	a.sampleMu.Lock()
+	defer a.sampleMu.Unlock()
+
+	a.seedExternalBaselineFromClient(cli)
+
+	ss := a.sampleStats()
+	var reportToCommit *protocol.StatsReportPayload
+	if ss.report != nil && hasStatsContent(ss.report) {
+		reportToCommit = ss.report
+	}
+	var rawBase json.RawMessage
+	hasBase := false
+	if ss.extReadOK && ss.extChanged {
+		rawBase = xray.EncodeCounterBaseline(ss.extNextBase)
+		hasBase = true
+	}
+
+	err := cli.StageAndCommitStats(reportToCommit, rawBase, hasBase)
+	// Always advance in-memory baselines alongside StagedReport so a transient
+	// disk error never causes double-counting on the next cycle.
+	if ss.extReadOK && ss.extChanged {
+		a.extBaseline.SetBaseline(ss.extNextBase)
+	}
+	if ss.embReadOK {
+		a.embBaseline.SetBaseline(ss.embNextBase)
+	}
+	return err
 }
 
 func (a *agentRuntime) collectAndEnqueueStats(enqueue func(*protocol.StatsReportPayload) (*protocol.StatsReportPayload, error)) error {
-	report, extReadOK, nextBase, changed := a.buildStatsReportWithBaseline()
-	if report == nil {
+	if a.client != nil {
+		return a.collectAndEnqueueStatsWithClient(a.client)
+	}
+	ss := a.sampleStats()
+	if ss.report == nil {
 		return nil
 	}
-	if _, err := enqueue(report); err != nil {
+	if _, err := enqueue(ss.report); err != nil {
 		return err
 	}
-	if extReadOK && changed {
-		if err := a.extBaseline.Commit(nextBase); err != nil {
-			return fmt.Errorf("commit external stats baseline: %w", err)
-		}
+	if ss.embReadOK {
+		a.embBaseline.SetBaseline(ss.embNextBase)
+	}
+	if ss.extReadOK && ss.extChanged {
+		a.extBaseline.SetBaseline(ss.extNextBase)
 	}
 	return nil
 }
@@ -557,7 +764,7 @@ func run(args []string) error {
 	flagDomain := fs.String("agent-domain", "", "override dedicated agent_domain")
 	flagToken := fs.String("token", "", "override agent token")
 	flagSecret := fs.String("secret", "", "override HMAC secret")
-	flagXrayMode := fs.String("xray-mode", "", "override xray runtime mode (embedded|external)")
+	flagXrayMode := fs.String("xray-mode", "", "override xray runtime mode (embedded|external|disabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -630,21 +837,20 @@ func run(args []string) error {
 		TLSInsecureSkipVerify: cfg.TLSInsecureSkipVerify,
 		Capabilities:          rt.capabilities(),
 		MetricsProvider:       rt.collector.Collect,
-		StatsCommitProvider:   rt.collectAndEnqueueStats,
-		StatsQueuePath:        cfg.EffectiveStatsQueuePath(),
+		StatsCommitProvider: func(_ func(*protocol.StatsReportPayload) (*protocol.StatsReportPayload, error)) error {
+			return rt.collectAndEnqueueStatsWithClient(rt.client)
+		},
+		StatsQueuePath: cfg.EffectiveStatsQueuePath(),
 		XrayStatusFn: func() (string, bool, int, int) {
 			return rt.xrayCtrl.Status(ctx)
 		},
+		XrayVersionFn: func() string {
+			return rt.xrayVersion(ctx)
+		},
 		ConfigVersionFn: rt.xrayCtrl.ConfigVersion,
 		ConfigHashFn:    rt.xrayCtrl.ConfigHash,
-		OnRegisterAck: func(info control.RegisterAckInfo) {
-			if info.ServerID > 0 {
-				rt.cfg.ServerID = info.ServerID
-			}
-			if info.Role != "" {
-				rt.cfg.Role = info.Role
-				rt.opsExec.Role = info.Role
-			}
+		OnDynamicAck: func(info control.RegisterAckInfo) {
+			rt.applyDynamicAck(ctx, info)
 		},
 		Handler: rt.handleCommand,
 		OnError: func(err error) {

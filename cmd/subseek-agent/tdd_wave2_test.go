@@ -114,12 +114,13 @@ func TestExternalStatsNonDestructiveBaselineTransactionalCommit(t *testing.T) {
 	defer srv.Stop()
 
 	dir := t.TempDir()
-	basePath := filepath.Join(dir, "baseline.json")
+	// Unified single-file checkpoint path (no separate baseline.json written).
 	badQueuePath := filepath.Join(dir, "queue-is-dir")
 	if err := os.MkdirAll(badQueuePath, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	goodQueuePath := filepath.Join(dir, "queue.json")
+	goodQueuePath := filepath.Join(dir, "checkpoint.json")
+	legacyBasePath := filepath.Join(dir, "baseline.json")
 
 	var logBuf bytes.Buffer
 	prevWriter := log.Writer()
@@ -130,11 +131,12 @@ func TestExternalStatsNonDestructiveBaselineTransactionalCommit(t *testing.T) {
 	cfg.Role = protocol.RoleFull
 	cfg.XrayMode = "external"
 	cfg.XrayAPIAddr = ln.Addr().String()
-	cfg.StatsBaselinePath = basePath
+	cfg.StatsQueuePath = goodQueuePath
+	cfg.StatsBaselinePath = ""
 	rt := newAgentRuntime(cfg)
 	defer rt.close()
 
-	// Attempt 1: gRPC fails midway on inbound>>> AND QueryOnlineIPs fails -> error logged, baseline untouched!
+	// Attempt 1: gRPC fails midway on inbound>>> AND QueryOnlineIPs fails -> error logged, checkpoint has no baseline!
 	cliGood, err := control.NewClient(control.ClientConfig{
 		ServerID:       1,
 		Token:          "t",
@@ -146,22 +148,24 @@ func TestExternalStatsNonDestructiveBaselineTransactionalCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.collectAndEnqueueStats(cliGood.EnqueueStats); err != nil {
+	if err := rt.collectAndEnqueueStatsWithClient(cliGood); err != nil {
 		t.Fatalf("attempt 1 unexpected enqueue error: %v", err)
 	}
 	if !strings.Contains(logBuf.String(), "QueryOnlineIPs") {
 		t.Fatalf("expected QueryOnlineIPs error logged, got logs: %s", logBuf.String())
 	}
-	if _, statErr := os.Stat(basePath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected baseline NOT persisted when gRPC failed midway")
+	if len(cliGood.ExternalBaseline()) != 0 {
+		t.Fatalf("expected external baseline NOT updated when gRPC failed midway")
 	}
 
-	// Attempt 2: gRPC succeeds (userUp=1000, inbDown=2000), queue disk persistence fails -> baseline untouched!
+	// Attempt 2: gRPC succeeds (userUp=1000, inbDown=2000), single-file checkpoint write fails -> dirty retained, no separate baseline file written!
 	mock.mu.Lock()
 	mock.failInb = false
 	mock.failOnline = false
 	mock.mu.Unlock()
 
+	rtBad := newAgentRuntime(cfg)
+	defer rtBad.close()
 	cliBad, err := control.NewClient(control.ClientConfig{
 		ServerID:       1,
 		Token:          "t",
@@ -173,35 +177,42 @@ func TestExternalStatsNonDestructiveBaselineTransactionalCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.collectAndEnqueueStats(cliBad.EnqueueStats); err == nil {
-		t.Fatal("expected attempt 2 to fail due to unwritable queue path")
+	if err := rtBad.collectAndEnqueueStatsWithClient(cliBad); err == nil {
+		t.Fatal("expected attempt 2 to fail due to unwritable checkpoint path")
 	}
-	if _, statErr := os.Stat(basePath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected baseline NOT persisted when queue persistence failed")
+	if !cliBad.CheckpointDirty() || cliBad.PendingStatsCount() != 1 {
+		t.Fatalf("expected dirty retained report on disk error, got dirty=%v pending=%d", cliBad.CheckpointDirty(), cliBad.PendingStatsCount())
+	}
+	if _, statErr := os.Stat(legacyBasePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected NO separate baseline.json written")
 	}
 
-	// Attempt 3: gRPC succeeds AND queue disk write succeeds -> exact 1000/2000 reported and baseline persisted!
-	cliGood2, err := control.NewClient(control.ClientConfig{
+	// Attempt 3: gRPC succeeds AND single-file checkpoint write succeeds -> exact 1000/2000 reported and baseline embedded!
+	if err := rt.collectAndEnqueueStatsWithClient(cliGood); err != nil {
+		t.Fatalf("attempt 3 failed: %v", err)
+	}
+	if len(cliGood.ExternalBaseline()) == 0 {
+		t.Fatalf("expected external_baseline persisted inside unified checkpoint")
+	}
+	if _, statErr := os.Stat(legacyBasePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected NO separate baseline.json created in unified mode")
+	}
+
+	// Restart runtime pointing at unified checkpoint -> counter still 1000/2000 yields 0 delta (no double counting)!
+	rt2 := newAgentRuntime(cfg)
+	defer rt2.close()
+	cliReload, err := control.NewClient(control.ClientConfig{
 		ServerID:       1,
 		Token:          "t",
 		Secret:         "s",
 		Mode:           "http",
 		MasterURL:      "http://127.0.0.1:1",
-		StatsQueuePath: filepath.Join(dir, "queue2.json"),
+		StatsQueuePath: goodQueuePath,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.collectAndEnqueueStats(cliGood2.EnqueueStats); err != nil {
-		t.Fatalf("attempt 3 failed: %v", err)
-	}
-	if _, statErr := os.Stat(basePath); statErr != nil {
-		t.Fatalf("expected baseline persisted after durable enqueue, got %v", statErr)
-	}
-
-	// Restart runtime pointing at persisted baseline -> counter still 1000/2000 yields 0 delta (no double counting)!
-	rt2 := newAgentRuntime(cfg)
-	defer rt2.close()
+	rt2.seedExternalBaselineFromClient(cliReload)
 	repAfterRestart := rt2.buildStatsReport()
 	if len(repAfterRestart.UserDeltas) != 0 || len(repAfterRestart.InboundDeltas) != 0 {
 		t.Fatalf("expected 0 delta after restart at same counter baseline, got users=%+v inbounds=%+v", repAfterRestart.UserDeltas, repAfterRestart.InboundDeltas)
@@ -212,11 +223,11 @@ func TestExternalStatsNonDestructiveBaselineTransactionalCommit(t *testing.T) {
 	mock.userUp = 1500
 	mock.inbDown = 2700
 	mock.mu.Unlock()
-	if err := rt2.collectAndEnqueueStats(cliGood2.EnqueueStats); err != nil {
+	if err := rt2.collectAndEnqueueStatsWithClient(cliReload); err != nil {
 		t.Fatalf("attempt 4 failed: %v", err)
 	}
-	if got := cliGood2.PendingStatsCount(); got != 2 {
-		t.Fatalf("expected 2 queued reports, got %d", got)
+	if got := cliReload.PendingStatsCount(); got < 2 {
+		t.Fatalf("expected at least 2 queued reports (1000/2000 + 500/700), got %d", got)
 	}
 	mock.mu.Lock()
 	for i, rf := range mock.resetFlags {

@@ -47,19 +47,41 @@ func TestEnsureExternalAPIConfigInjectsOnlyWhenMissing(t *testing.T) {
 		t.Fatalf("expected first routing rule -> subseek-api, got %#v", firstRule)
 	}
 
-	// If sibling file in confdir already configures api, leave rawCfg untouched.
+	// Incomplete sibling file (only StatsService, missing HandlerService/stats/inbound/routing) MUST be completed while preserving tag & existing service.
 	if err := os.WriteFile(filepath.Join(dir, "99-custom-api.json"), []byte(`{"api":{"tag":"custom","services":["StatsService"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := ext.EnsureExternalAPIConfig(base)
+	if err != nil {
+		t.Fatalf("EnsureExternalAPIConfig with incomplete sibling api: %v", err)
+	}
+	var doc2 map[string]any
+	if err := json.Unmarshal(completed, &doc2); err != nil {
+		t.Fatal(err)
+	}
+	api2, ok := doc2["api"].(map[string]any)
+	if !ok || api2["tag"] != "custom" {
+		t.Fatalf("expected sibling api.tag=custom preserved, got %#v", doc2["api"])
+	}
+	svcs2 := toStringSet(api2["services"])
+	if !svcs2["StatsService"] || !svcs2["HandlerService"] {
+		t.Fatalf("expected both StatsService and HandlerService after completion, got %#v", api2["services"])
+	}
+
+	// Complete sibling file (api with both services + stats + inbound + routing rule -> custom) leaves rawCfg untouched.
+	completeSib := `{"api":{"tag":"custom","services":["HandlerService","StatsService"]},"stats":{},"inbounds":[{"tag":"api-in","listen":"127.0.0.1","port":19085,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1"}}],"routing":{"rules":[{"type":"field","inboundTag":["api-in"],"outboundTag":"custom"}]}}`
+	if err := os.WriteFile(filepath.Join(dir, "99-custom-api.json"), []byte(completeSib), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	untouched, err := ext.EnsureExternalAPIConfig(base)
 	if err != nil {
-		t.Fatalf("EnsureExternalAPIConfig with sibling api: %v", err)
+		t.Fatalf("EnsureExternalAPIConfig with complete sibling api: %v", err)
 	}
-	var doc2 map[string]any
-	if err := json.Unmarshal(untouched, &doc2); err != nil {
+	var doc3 map[string]any
+	if err := json.Unmarshal(untouched, &doc3); err != nil {
 		t.Fatal(err)
 	}
-	if _, exists := doc2["api"]; exists {
-		t.Fatalf("must not inject duplicate api block when sibling confdir file defines api")
+	if _, exists := doc3["api"]; exists {
+		t.Fatalf("must not inject duplicate api block when sibling confdir file defines complete api")
 	}
 }

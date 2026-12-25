@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -57,6 +58,7 @@ type EmitFunc func(protocol.OpsStreamPayload)
 
 // Executor runs strictly whitelisted operational commands with monotonic seq & progress.
 type Executor struct {
+	roleMu          sync.RWMutex
 	Version         string
 	Role            string
 	XrayServiceName string
@@ -80,6 +82,19 @@ func (e *Executor) lookPath(bin string) bool {
 	}
 	_, err := lp(bin)
 	return err == nil
+}
+
+// SetRole updates the executor's runtime role guard in a race-free manner.
+func (e *Executor) SetRole(role string) {
+	e.roleMu.Lock()
+	e.Role = role
+	e.roleMu.Unlock()
+}
+
+func (e *Executor) currentRole() string {
+	e.roleMu.RLock()
+	defer e.roleMu.RUnlock()
+	return e.Role
 }
 
 func (e *Executor) maxBytes() int64 {
@@ -141,7 +156,7 @@ func (e *Executor) Execute(ctx context.Context, req protocol.OpsExecPayload, emi
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err := config.CheckRoleGuard(e.Role, op); err != nil {
+	if err := config.CheckRoleGuard(e.currentRole(), op); err != nil {
 		finish(1, err)
 		return
 	}
@@ -301,8 +316,15 @@ func (e *Executor) installXray(ctx context.Context, params map[string]string, se
 		_ = os.Remove(target)
 		return err
 	}
+	e.invalidateXrayVersionCache()
 	send("stdout", "xray installed at "+target, 95)
 	return nil
+}
+
+func (e *Executor) invalidateXrayVersionCache() {
+	if inv, ok := e.XrayCtrl.(interface{ InvalidateVersionCache() }); ok {
+		inv.InvalidateVersionCache()
+	}
 }
 
 func (e *Executor) uninstallXray(ctx context.Context, svc string, send func(string, string, int)) error {
@@ -320,6 +342,7 @@ func (e *Executor) uninstallXray(ctx context.Context, svc string, send func(stri
 	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	e.invalidateXrayVersionCache()
 	send("stdout", "xray uninstalled", 95)
 	return nil
 }

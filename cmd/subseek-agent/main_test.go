@@ -131,19 +131,38 @@ func TestRuntimeRoleGuardRateLimitAndStatsContract(t *testing.T) {
 	ngEnv, _ := protocol.NewEnvelope("2", protocol.TypeNginxDeploy, 12, 2, "", protocol.NginxDeployPayload{Domain: "a.com"})
 	nrep, _ := rt.handleCommand(context.Background(), ngEnv)
 	ngRes, _ := protocol.DecodePayload[protocol.NginxDeployResultPayload](*nrep)
-	if ngRes.OK {
-		t.Fatal("expected monitor_only to reject nginx.deploy")
+	if strings.Contains(ngRes.Error, "forbidden") {
+		t.Fatalf("expected monitor_only to allow nginx.deploy past role guard, got %+v", ngRes)
 	}
+
+	rlDeniedEnv, _ := protocol.NewEnvelope("3a", protocol.TypeRateLimitPush, 12, 3, "", protocol.RateLimitPushPayload{
+		Version: 7,
+		Users:   []protocol.UserRateLimitPolicy{{Email: "u@test", SpeedLimitBPS: 10240}},
+	})
+	rlDeniedRep, err := rt.handleCommand(context.Background(), rlDeniedEnv)
+	if err != nil || rlDeniedRep == nil {
+		t.Fatalf("monitor_only ratelimit.push failed: %v", err)
+	}
+	rlDeniedAck, _ := protocol.DecodePayload[protocol.RateLimitAckPayload](*rlDeniedRep)
+	if rlDeniedAck.OK || !strings.Contains(rlDeniedAck.Error, "forbidden") {
+		t.Fatalf("expected monitor_only to reject ratelimit.push, got %+v", rlDeniedAck)
+	}
+
+	fullCfg := config.DefaultConfig()
+	fullCfg.ServerID = 12
+	fullCfg.Role = protocol.RoleFull
+	fullRT := newAgentRuntime(fullCfg)
+	defer fullRT.close()
 
 	rlEnv, _ := protocol.NewEnvelope("3", protocol.TypeRateLimitPush, 12, 3, "", protocol.RateLimitPushPayload{
 		Version: 7,
 		Users:   []protocol.UserRateLimitPolicy{{Email: "u@test", SpeedLimitBPS: 10240}},
 	})
-	rlRep, err := rt.handleCommand(context.Background(), rlEnv)
+	rlRep, err := fullRT.handleCommand(context.Background(), rlEnv)
 	if err != nil || rlRep == nil {
 		t.Fatalf("ratelimit.push failed: %v", err)
 	}
-	if rt.registry.EffectiveSpeedBPS("u@test") != 10240 {
+	if fullRT.registry.EffectiveSpeedBPS("u@test") != 10240 {
 		t.Fatal("expected rate limit applied")
 	}
 	rlAck, _ := protocol.DecodePayload[protocol.RateLimitAckPayload](*rlRep)
@@ -152,8 +171,8 @@ func TestRuntimeRoleGuardRateLimitAndStatsContract(t *testing.T) {
 	}
 
 	// Check stats.report uses flat window_start/window_end/user_deltas/nic_delta.
-	rt.registry.AddUp("u@test", 512)
-	sr := rt.buildStatsReport()
+	fullRT.registry.AddUp("u@test", 512)
+	sr := fullRT.buildStatsReport()
 	if sr.WindowEnd < sr.WindowStart || len(sr.UserDeltas) != 1 || sr.UserDeltas[0].UpBytes != 512 {
 		t.Fatalf("unexpected stats report: %+v", sr)
 	}

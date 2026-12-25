@@ -56,6 +56,7 @@ type ClientConfig struct {
 	BackupMasterURLs      []string
 	XrayMode              string
 	XrayVersion           string
+	XrayVersionFn         func() string
 	ConfigVersion         int64
 	HeartbeatInterval     time.Duration
 	StatsInterval         time.Duration
@@ -67,10 +68,11 @@ type ClientConfig struct {
 	MetricsProvider     func() protocol.SystemMetrics
 	StatsProvider       func() *protocol.StatsReportPayload
 	StatsCommitProvider func(enqueue func(*protocol.StatsReportPayload) (*protocol.StatsReportPayload, error)) error
-	StatsQueuePath      string
-	MaxPendingStats     int
+	StatsQueuePath       string
+	MaxPendingStats      int
 	MaxPendingStatsBytes int
-	MaxStatsInFlight    int
+	MaxSingleReportBytes int
+	MaxStatsInFlight     int
 	StatsAckTimeout     time.Duration
 	StatsRetention      time.Duration
 	NowFn               func() time.Time
@@ -78,6 +80,7 @@ type ClientConfig struct {
 	ConfigVersionFn func() int64
 	ConfigHashFn    func() string
 	OnRegisterAck   func(RegisterAckInfo)
+	OnDynamicAck    func(RegisterAckInfo)
 	Handler         CommandHandler
 	OnError         func(error)
 }
@@ -85,11 +88,37 @@ type ClientConfig struct {
 const (
 	defaultMaxPendingStats      = 512
 	defaultMaxPendingStatsBytes = 16 * 1024 * 1024
+	defaultMaxSingleReportBytes = 2 * 1024 * 1024
 	defaultMaxStatsInFlight     = 4
 	maxAllowedStatsInFlight     = 8
 	defaultStatsAckTimeout      = 10 * time.Second
 	defaultStatsRetention       = 30 * 24 * time.Hour
+	telemetryCheckpointVersion  = 1
+	maxSlimIPs                  = 64
 )
+
+// ErrStatsQueueFull indicates the pending stats queue has reached its strict
+// count or serialized byte budget and callers must leave unaccepted deltas in
+// their source counters until ACKs free capacity.
+var ErrStatsQueueFull = errors.New("stats queue full (backpressure)")
+
+// QueuedStatsItem is one report slot inside the unified atomic telemetry checkpoint.
+// Once EverSent or Frozen becomes true, Report and its ReportID are permanently immutable.
+type QueuedStatsItem struct {
+	Report   *protocol.StatsReportPayload `json:"report"`
+	EverSent bool                         `json:"ever_sent,omitempty"`
+	Frozen   bool                         `json:"frozen,omitempty"`
+}
+
+// TelemetryCheckpoint combines the pending stats queue, aggregated backpressure
+// staging slot, and external Xray monotonic baseline into a single atomically
+// replaced JSON file.
+type TelemetryCheckpoint struct {
+	Version          int                          `json:"version"`
+	Items            []QueuedStatsItem            `json:"items"`
+	StagedReport     *protocol.StatsReportPayload `json:"staged_report,omitempty"`
+	ExternalBaseline json.RawMessage              `json:"external_baseline,omitempty"`
+}
 
 type wsInFlightEntry struct {
 	sentAt      time.Time
@@ -107,6 +136,7 @@ type Client struct {
 
 	maxPendingStats      int
 	maxPendingStatsBytes int
+	maxSingleReportBytes int
 	maxInFlight          int
 	ackTimeout           time.Duration
 	statsRetention       time.Duration
@@ -125,7 +155,10 @@ type Client struct {
 	instanceID         string
 	reportSeq          atomic.Uint64
 	statsMu            sync.Mutex
-	pendingStats       []*protocol.StatsReportPayload
+	pendingItems       []QueuedStatsItem
+	stagedReport       *protocol.StatsReportPayload
+	externalBaseline   json.RawMessage
+	checkpointDirty    bool
 	pendingStatsBytes  int
 	lastSavedStatsJSON []byte
 	inFlight           map[string]*wsInFlightEntry
@@ -170,6 +203,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxPendingStatsBytes
 	}
+	maxSingle := cfg.MaxSingleReportBytes
+	if maxSingle <= 0 {
+		maxSingle = defaultMaxSingleReportBytes
+	}
+	if maxSingle > maxBytes {
+		maxSingle = maxBytes
+	}
 	maxInFlight := cfg.MaxStatsInFlight
 	if maxInFlight <= 0 {
 		maxInFlight = defaultMaxStatsInFlight
@@ -209,6 +249,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		backoff:              NewBackoff(),
 		maxPendingStats:      maxCount,
 		maxPendingStatsBytes: maxBytes,
+		maxSingleReportBytes: maxSingle,
 		maxInFlight:          maxInFlight,
 		ackTimeout:           ackTimeout,
 		statsRetention:       retention,
@@ -272,7 +313,21 @@ func (c *Client) ConfigHash() string {
 func (c *Client) PendingStatsCount() int {
 	c.statsMu.Lock()
 	defer c.statsMu.Unlock()
-	return len(c.pendingStats)
+	return len(c.pendingItems)
+}
+
+// ExternalBaseline returns a copy of the persisted external Xray baseline JSON blob.
+func (c *Client) ExternalBaseline() json.RawMessage {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	return append(json.RawMessage(nil), c.externalBaseline...)
+}
+
+// CheckpointDirty reports whether in-memory checkpoint changes have not yet been durably written.
+func (c *Client) CheckpointDirty() bool {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	return c.checkpointDirty
 }
 
 func cloneStatsPayload(p *protocol.StatsReportPayload) *protocol.StatsReportPayload {
@@ -408,16 +463,17 @@ func mergeStatsPayload(dst, src *protocol.StatsReportPayload) {
 
 	type fwdKey struct {
 		ruleID        string
+		revision      int64
 		chainID       string
 		hopIndex      int
 		userPackageID int64
 	}
 	fIdx := make(map[fwdKey]int, len(dst.ForwardDeltas))
 	for i, d := range dst.ForwardDeltas {
-		fIdx[fwdKey{ruleID: d.RuleID, chainID: d.ChainID, hopIndex: d.HopIndex, userPackageID: d.UserPackageID}] = i
+		fIdx[fwdKey{ruleID: d.RuleID, revision: d.Revision, chainID: d.ChainID, hopIndex: d.HopIndex, userPackageID: d.UserPackageID}] = i
 	}
 	for _, s := range src.ForwardDeltas {
-		k := fwdKey{ruleID: s.RuleID, chainID: s.ChainID, hopIndex: s.HopIndex, userPackageID: s.UserPackageID}
+		k := fwdKey{ruleID: s.RuleID, revision: s.Revision, chainID: s.ChainID, hopIndex: s.HopIndex, userPackageID: s.UserPackageID}
 		if i, ok := fIdx[k]; ok {
 			dst.ForwardDeltas[i].UpBytes += s.UpBytes
 			dst.ForwardDeltas[i].DownBytes += s.DownBytes
@@ -436,11 +492,165 @@ func mergeStatsPayload(dst, src *protocol.StatsReportPayload) {
 
 func (c *Client) recomputeStatsBytesLocked() int {
 	total := 0
-	for _, item := range c.pendingStats {
-		total += statsReportByteSize(item)
+	for _, item := range c.pendingItems {
+		total += statsReportByteSize(item.Report)
 	}
 	c.pendingStatsBytes = total
 	return total
+}
+
+func (c *Client) nextReportID() string {
+	return fmt.Sprintf("%s-%d", c.instanceID, c.reportSeq.Add(1))
+}
+
+func hasStatsContent(p *protocol.StatsReportPayload) bool {
+	if p == nil {
+		return false
+	}
+	return len(p.UserDeltas) > 0 ||
+		len(p.InboundDeltas) > 0 ||
+		len(p.ForwardDeltas) > 0 ||
+		p.NICDelta.Rx != 0 ||
+		p.NICDelta.Tx != 0
+}
+
+func slimSingleEntry(rep *protocol.StatsReportPayload, maxSingle int) {
+	if rep == nil {
+		return
+	}
+	hardLimit := maxSingle
+	if hardLimit <= 0 || hardLimit > defaultMaxSingleReportBytes {
+		hardLimit = defaultMaxSingleReportBytes
+	}
+	if statsReportByteSize(rep) <= hardLimit {
+		return
+	}
+	for i := range rep.UserDeltas {
+		rep.UserDeltas[i].OnlineIPDetails = nil
+	}
+	if statsReportByteSize(rep) <= hardLimit {
+		return
+	}
+	for i := range rep.UserDeltas {
+		if len(rep.UserDeltas[i].OnlineIPs) > maxSlimIPs {
+			rep.UserDeltas[i].OnlineIPs = append([]string(nil), rep.UserDeltas[i].OnlineIPs[:maxSlimIPs]...)
+		}
+	}
+	for i := range rep.ForwardDeltas {
+		if len(rep.ForwardDeltas[i].ClientIPs) > maxSlimIPs {
+			rep.ForwardDeltas[i].ClientIPs = append([]string(nil), rep.ForwardDeltas[i].ClientIPs[:maxSlimIPs]...)
+		}
+	}
+}
+
+func splitStatsReport(p *protocol.StatsReportPayload, maxSingle int, nextID func() string) []*protocol.StatsReportPayload {
+	if p == nil {
+		return nil
+	}
+	base := cloneStatsPayload(p)
+	if base.ReportID == "" {
+		base.ReportID = nextID()
+	}
+	totalEntries := len(base.UserDeltas) + len(base.InboundDeltas) + len(base.ForwardDeltas)
+	if maxSingle <= 0 || totalEntries <= 1 || statsReportByteSize(base) <= maxSingle {
+		slimSingleEntry(base, maxSingle)
+		return []*protocol.StatsReportPayload{base}
+	}
+
+	var chunks []*protocol.StatsReportPayload
+	cur := &protocol.StatsReportPayload{
+		ReportID:    base.ReportID,
+		WindowStart: base.WindowStart,
+		WindowEnd:   base.WindowEnd,
+		NICDelta:    base.NICDelta,
+	}
+	curEntries := 0
+	flushChunk := func() {
+		chunks = append(chunks, cur)
+		cur = &protocol.StatsReportPayload{
+			ReportID:    nextID(),
+			WindowStart: base.WindowStart,
+			WindowEnd:   base.WindowEnd,
+		}
+		curEntries = 0
+	}
+	flushIfOversized := func(pop func(), push func()) {
+		if statsReportByteSize(cur) <= maxSingle {
+			return
+		}
+		if curEntries == 1 && (cur.NICDelta.Rx != 0 || cur.NICDelta.Tx != 0) {
+			// Emit NICDelta separately so the single entry stays strictly minimal.
+			pop()
+			curEntries = 0
+			flushChunk()
+			push()
+			curEntries = 1
+			slimSingleEntry(cur, maxSingle)
+			return
+		}
+		if curEntries > 1 {
+			pop()
+			curEntries--
+			flushChunk()
+			push()
+			curEntries = 1
+		}
+		slimSingleEntry(cur, maxSingle)
+	}
+
+	for _, d := range base.UserDeltas {
+		cur.UserDeltas = append(cur.UserDeltas, d)
+		curEntries++
+		flushIfOversized(
+			func() { cur.UserDeltas = cur.UserDeltas[:len(cur.UserDeltas)-1] },
+			func() { cur.UserDeltas = append(cur.UserDeltas, d) },
+		)
+	}
+	for _, d := range base.InboundDeltas {
+		cur.InboundDeltas = append(cur.InboundDeltas, d)
+		curEntries++
+		flushIfOversized(
+			func() { cur.InboundDeltas = cur.InboundDeltas[:len(cur.InboundDeltas)-1] },
+			func() { cur.InboundDeltas = append(cur.InboundDeltas, d) },
+		)
+	}
+	for _, d := range base.ForwardDeltas {
+		cur.ForwardDeltas = append(cur.ForwardDeltas, d)
+		curEntries++
+		flushIfOversized(
+			func() { cur.ForwardDeltas = cur.ForwardDeltas[:len(cur.ForwardDeltas)-1] },
+			func() { cur.ForwardDeltas = append(cur.ForwardDeltas, d) },
+		)
+	}
+	if curEntries > 0 || cur.NICDelta.Rx != 0 || cur.NICDelta.Tx != 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
+}
+
+func combineStatsReports(items []*protocol.StatsReportPayload) *protocol.StatsReportPayload {
+	if len(items) == 0 {
+		return nil
+	}
+	out := cloneStatsPayload(items[0])
+	for i := 1; i < len(items); i++ {
+		src := items[i]
+		if src == nil {
+			continue
+		}
+		if src.WindowStart > 0 && (out.WindowStart == 0 || src.WindowStart < out.WindowStart) {
+			out.WindowStart = src.WindowStart
+		}
+		if src.WindowEnd > out.WindowEnd {
+			out.WindowEnd = src.WindowEnd
+		}
+		out.NICDelta.Rx += src.NICDelta.Rx
+		out.NICDelta.Tx += src.NICDelta.Tx
+		out.UserDeltas = append(out.UserDeltas, src.UserDeltas...)
+		out.InboundDeltas = append(out.InboundDeltas, src.InboundDeltas...)
+		out.ForwardDeltas = append(out.ForwardDeltas, src.ForwardDeltas...)
+	}
+	return out
 }
 
 func (c *Client) signalWSFlush() {
@@ -457,85 +667,252 @@ func (c *Client) PendingStatsBytes() int {
 	return c.pendingStatsBytes
 }
 
-// EnqueueStats durably appends (or coalesces on count/byte backpressure without
-// dropping oldest unacked traffic) a stats report into the delivery queue.
-// If disk persistence fails, the in-memory mutation is rolled back and an error is returned.
-func (c *Client) EnqueueStats(p *protocol.StatsReportPayload) (*protocol.StatsReportPayload, error) {
-	if p == nil {
-		return nil, nil
+// FlushCheckpoint retries saving any dirty in-memory telemetry checkpoint to disk.
+func (c *Client) FlushCheckpoint() error {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	if !c.checkpointDirty {
+		return nil
 	}
-	cp := cloneStatsPayload(p)
-	if cp.ReportID == "" {
-		cp.ReportID = fmt.Sprintf("%s-%d", c.instanceID, c.reportSeq.Add(1))
-	}
-	cpSize := statsReportByteSize(cp)
+	return c.saveStatsQueueLocked()
+}
 
+func (c *Client) effectiveMaxSingle() int {
+	m := c.maxSingleReportBytes
+	if c.maxPendingStatsBytes > 0 && (m <= 0 || m > c.maxPendingStatsBytes) {
+		m = c.maxPendingStatsBytes
+	}
+	return m
+}
+
+func (c *Client) admitChunksLocked(chunks []*protocol.StatsReportPayload) (accepted []*protocol.StatsReportPayload, rejectedIdx int) {
+	effMaxSingle := c.effectiveMaxSingle()
+	multiChunk := len(chunks) > 1
+	rejectedIdx = len(chunks)
+
+	for i, chunk := range chunks {
+		chunkSize := statsReportByteSize(chunk)
+		// Fast path: fits directly as a new queue item within strict count and byte budgets.
+		if len(c.pendingItems) < c.maxPendingStats && c.pendingStatsBytes+chunkSize <= c.maxPendingStatsBytes {
+			freeze := chunkSize >= effMaxSingle || (multiChunk && i < len(chunks)-1)
+			c.pendingItems = append(c.pendingItems, QueuedStatsItem{
+				Report: cloneStatsPayload(chunk),
+				Frozen: freeze,
+			})
+			c.pendingStatsBytes += chunkSize
+			accepted = append(accepted, cloneStatsPayload(chunk))
+			continue
+		}
+
+		// Backpressure path: may merge ONLY into an unfrozen, never-sent tail while
+		// strictly staying inside both effectiveMaxSingle and MaxPendingStatsBytes.
+		if len(c.pendingItems) > 0 {
+			tailIdx := len(c.pendingItems) - 1
+			tail := &c.pendingItems[tailIdx]
+			if !tail.Frozen && !tail.EverSent {
+				oldTailSize := statsReportByteSize(tail.Report)
+				candidate := cloneStatsPayload(tail.Report)
+				mergeStatsPayload(candidate, chunk)
+				newTailSize := statsReportByteSize(candidate)
+				newTotal := c.pendingStatsBytes - oldTailSize + newTailSize
+				if newTailSize <= effMaxSingle && newTotal <= c.maxPendingStatsBytes {
+					tail.Report = candidate
+					if newTailSize >= effMaxSingle {
+						tail.Frozen = true
+					}
+					c.pendingStatsBytes = newTotal
+					accepted = append(accepted, cloneStatsPayload(chunk))
+					continue
+				}
+			}
+		}
+
+		// Empty-queue forward-progress invariant: never deadlock at pending=0 when a
+		// single minimal (already slimmed) entry exceeds a tiny MaxPendingStatsBytes budget.
+		if len(c.pendingItems) == 0 && c.maxPendingStats > 0 {
+			c.pendingItems = append(c.pendingItems, QueuedStatsItem{
+				Report: cloneStatsPayload(chunk),
+				Frozen: true,
+			})
+			c.pendingStatsBytes += chunkSize
+			accepted = append(accepted, cloneStatsPayload(chunk))
+			continue
+		}
+
+		rejectedIdx = i
+		break
+	}
+	return accepted, rejectedIdx
+}
+
+func (c *Client) drainStagedLocked() (accepted []*protocol.StatsReportPayload, hasRemaining bool) {
+	if c.stagedReport == nil || !hasStatsContent(c.stagedReport) {
+		c.stagedReport = nil
+		return nil, false
+	}
+	chunks := splitStatsReport(c.stagedReport, c.effectiveMaxSingle(), c.nextReportID)
+	accepted, rejectedIdx := c.admitChunksLocked(chunks)
+	if rejectedIdx < len(chunks) {
+		rem := &protocol.StatsReportPayload{}
+		for _, ch := range chunks[rejectedIdx:] {
+			mergeStatsPayload(rem, ch)
+		}
+		rem.ReportID = ""
+		c.stagedReport = rem
+		return accepted, true
+	}
+	c.stagedReport = nil
+	return accepted, false
+}
+
+// StageAndCommitStats merges new stats deltas in-place into the single O(active keys)
+// StagedReport slot, optionally updates ExternalBaseline, drains as many chunks as fit
+// into pendingItems (preserving empty-queue forward progress), and persists the unified
+// TelemetryCheckpoint atomically.
+func (c *Client) StageAndCommitStats(p *protocol.StatsReportPayload, extBase json.RawMessage, hasExtBase bool) error {
 	c.statsMu.Lock()
 	now := c.nowFn().UTC()
-	var backpressureErr error
-
-	prevLen := len(c.pendingStats)
-	prevBytes := c.pendingStatsBytes
-	prevSlice := append([]*protocol.StatsReportPayload(nil), c.pendingStats...)
-	var prevTailCopy *protocol.StatsReportPayload
-	var result *protocol.StatsReportPayload
-
 	expired := c.purgeExpiredStatsLocked(now)
-	if len(c.pendingStats) > 0 {
-		tailIdx := len(c.pendingStats) - 1
-		tail := c.pendingStats[tailIdx]
-		_, tailInFlight := c.inFlight[tail.ReportID]
-		overCount := len(c.pendingStats) >= c.maxPendingStats
-		overBytes := c.pendingStatsBytes+cpSize > c.maxPendingStatsBytes
-		if overCount || overBytes {
-			if !tailInFlight {
-				prevTailCopy = cloneStatsPayload(tail)
-				mergeStatsPayload(tail, cp)
-				result = cloneStatsPayload(tail)
-				c.recomputeStatsBytesLocked()
-			} else {
-				// All queued tail reports are currently in-flight: create a single unsent
-				// overflow tail slot so older unacked reports are never dropped and future
-				// overflows coalesce into this slot.
-				c.pendingStats = append(c.pendingStats, cp)
-				c.pendingStatsBytes += cpSize
-				result = cloneStatsPayload(cp)
-			}
-			backpressureErr = fmt.Errorf("stats queue backpressure: coalesced report (count=%d/%d bytes=%d/%d)",
-				len(c.pendingStats), c.maxPendingStats, c.pendingStatsBytes, c.maxPendingStatsBytes)
-		} else {
-			c.pendingStats = append(c.pendingStats, cp)
-			c.pendingStatsBytes += cpSize
-			result = cloneStatsPayload(cp)
-		}
-	} else {
-		c.pendingStats = append(c.pendingStats, cp)
-		c.pendingStatsBytes += cpSize
-		result = cloneStatsPayload(cp)
+
+	var retryErr error
+	if c.checkpointDirty {
+		retryErr = c.saveStatsQueueLocked()
 	}
 
-	if err := c.saveStatsQueueLocked(); err != nil {
-		// Roll back in-memory enqueue so callers (e.g. external stats baseline) stay consistent.
-		if prevTailCopy != nil && len(c.pendingStats) > 0 {
-			c.pendingStats[len(c.pendingStats)-1] = prevTailCopy
-		} else if len(prevSlice) == prevLen {
-			c.pendingStats = prevSlice
+	mutated := len(expired) > 0
+	if p != nil && hasStatsContent(p) {
+		if c.stagedReport == nil {
+			c.stagedReport = cloneStatsPayload(p)
+			c.stagedReport.ReportID = ""
+		} else {
+			mergeStatsPayload(c.stagedReport, p)
 		}
-		c.pendingStatsBytes = prevBytes
-		c.statsMu.Unlock()
-		c.reportErr(fmt.Errorf("persist stats queue: %w", err))
-		return nil, err
+		mutated = true
+	}
+	if hasExtBase {
+		c.externalBaseline = append(json.RawMessage(nil), extBase...)
+		mutated = true
+	}
+
+	accepted, hasRemaining := c.drainStagedLocked()
+	if len(accepted) > 0 {
+		mutated = true
+	}
+
+	var saveErr error
+	if mutated {
+		c.checkpointDirty = true
+		saveErr = c.saveStatsQueueLocked()
+	} else if retryErr != nil {
+		saveErr = retryErr
+	}
+	pendingCount := len(c.pendingItems)
+	pendingBytes := c.pendingStatsBytes
+	c.statsMu.Unlock()
+
+	for _, expErr := range expired {
+		c.reportErr(expErr)
+	}
+	var bpErr error
+	if hasRemaining {
+		bpErr = fmt.Errorf("%w: pending=%d/%d bytes=%d/%d", ErrStatsQueueFull, pendingCount, c.maxPendingStats, pendingBytes, c.maxPendingStatsBytes)
+		c.reportErr(bpErr)
+	}
+	if saveErr != nil {
+		c.reportErr(fmt.Errorf("persist stats checkpoint: %w", saveErr))
+		return saveErr
+	}
+	if len(accepted) > 0 {
+		c.signalWSFlush()
+	}
+	return bpErr
+}
+
+// CommitStatsCheckpoint atomically commits accepted report chunks (strictly obeying
+// MaxPendingStats, MaxPendingStatsBytes, MaxSingleReportBytes, and Frozen/EverSent
+// immutability) together with the caller's updated external baseline JSON in a single
+// atomic checkpoint file write.
+//
+// Disk persistence failures keep accepted chunks and the updated baseline in memory
+// (checkpointDirty=true) and block network sends until a subsequent write succeeds,
+// preventing both lost traffic (C3-02) and duplicate ReportIDs (C3-01).
+//
+// When queue capacity is exhausted, any unaccepted tail chunks are returned in remaining
+// so callers can retain them without violating MaxPendingStatsBytes (C3-03).
+func (c *Client) CommitStatsCheckpoint(
+	p *protocol.StatsReportPayload,
+	buildBaseline func(accepted []*protocol.StatsReportPayload, remaining *protocol.StatsReportPayload) (bool, json.RawMessage),
+) (accepted []*protocol.StatsReportPayload, remaining *protocol.StatsReportPayload, err error) {
+	c.statsMu.Lock()
+	now := c.nowFn().UTC()
+	expired := c.purgeExpiredStatsLocked(now)
+
+	var retryErr error
+	if c.checkpointDirty {
+		retryErr = c.saveStatsQueueLocked()
+	}
+
+	var chunks []*protocol.StatsReportPayload
+	if p != nil {
+		chunks = splitStatsReport(p, c.effectiveMaxSingle(), c.nextReportID)
+	}
+
+	accepted, rejectedIdx := c.admitChunksLocked(chunks)
+	mutated := len(expired) > 0 || len(accepted) > 0
+
+	if rejectedIdx < len(chunks) {
+		remaining = combineStatsReports(chunks[rejectedIdx:])
+	}
+
+	if buildBaseline != nil {
+		if updateBase, rawBase := buildBaseline(accepted, remaining); updateBase {
+			c.externalBaseline = append(json.RawMessage(nil), rawBase...)
+			mutated = true
+		}
+	}
+
+	var saveErr error
+	if mutated {
+		c.checkpointDirty = true
+		saveErr = c.saveStatsQueueLocked()
+	} else if retryErr != nil {
+		saveErr = retryErr
 	}
 	c.statsMu.Unlock()
 
 	for _, expErr := range expired {
 		c.reportErr(expErr)
 	}
-	if backpressureErr != nil {
-		c.reportErr(backpressureErr)
+	var bpErr error
+	if remaining != nil {
+		bpErr = fmt.Errorf("%w: pending=%d/%d bytes=%d/%d", ErrStatsQueueFull, c.PendingStatsCount(), c.maxPendingStats, c.PendingStatsBytes(), c.maxPendingStatsBytes)
+		c.reportErr(bpErr)
 	}
-	c.signalWSFlush()
-	return result, nil
+	if saveErr != nil {
+		c.reportErr(fmt.Errorf("persist stats checkpoint: %w", saveErr))
+		err = saveErr
+	} else if bpErr != nil {
+		err = bpErr
+	}
+	if len(accepted) > 0 && saveErr == nil {
+		c.signalWSFlush()
+	}
+	return accepted, remaining, err
+}
+
+// EnqueueStats durably appends (or merges into an unfrozen, never-sent tail within
+// strict MaxSingleReportBytes and MaxPendingStatsBytes limits) a stats report.
+// On disk failure, the report stays in memory (dirty=true) and sending pauses until persisted.
+// On queue budget exhaustion, ErrStatsQueueFull is returned without exceeding budgets.
+func (c *Client) EnqueueStats(p *protocol.StatsReportPayload) (*protocol.StatsReportPayload, error) {
+	if p == nil {
+		return nil, nil
+	}
+	accepted, _, err := c.CommitStatsCheckpoint(p, nil)
+	if len(accepted) == 0 {
+		return nil, err
+	}
+	return accepted[0], err
 }
 
 func (c *Client) enqueueStats(p *protocol.StatsReportPayload) *protocol.StatsReportPayload {
@@ -553,8 +930,8 @@ func (c *Client) ackStats(reportID string) {
 	c.statsMu.Lock()
 	delete(c.inFlight, reportID)
 	idx := -1
-	for i, item := range c.pendingStats {
-		if item.ReportID == reportID {
+	for i, item := range c.pendingItems {
+		if item.Report != nil && item.Report.ReportID == reportID {
 			idx = i
 			break
 		}
@@ -563,22 +940,24 @@ func (c *Client) ackStats(reportID string) {
 		c.statsMu.Unlock()
 		return
 	}
-	removedSize := statsReportByteSize(c.pendingStats[idx])
-	c.pendingStats = append(c.pendingStats[:idx], c.pendingStats[idx+1:]...)
+	removedSize := statsReportByteSize(c.pendingItems[idx].Report)
+	c.pendingItems = append(c.pendingItems[:idx], c.pendingItems[idx+1:]...)
 	c.pendingStatsBytes -= removedSize
-	if c.pendingStatsBytes < 0 || len(c.pendingStats) == 0 {
+	if c.pendingStatsBytes < 0 || len(c.pendingItems) == 0 {
 		c.recomputeStatsBytesLocked()
 	}
+	c.drainStagedLocked()
+	c.checkpointDirty = true
 	err := c.saveStatsQueueLocked()
 	c.statsMu.Unlock()
 	if err != nil {
-		c.reportErr(fmt.Errorf("persist stats queue after ack %s: %w", reportID, err))
+		c.reportErr(fmt.Errorf("persist stats checkpoint after ack %s: %w", reportID, err))
 	}
 	c.signalWSFlush()
 }
 
 func (c *Client) purgeExpiredStatsLocked(now time.Time) []error {
-	if c.statsRetention <= 0 || len(c.pendingStats) == 0 {
+	if c.statsRetention <= 0 || len(c.pendingItems) == 0 {
 		return nil
 	}
 	maxAgeSec := int64(c.statsRetention.Seconds())
@@ -586,26 +965,29 @@ func (c *Client) purgeExpiredStatsLocked(now time.Time) []error {
 		return nil
 	}
 	nowUnix := now.UTC().Unix()
-	var kept []*protocol.StatsReportPayload
+	var kept []QueuedStatsItem
 	var auditErrs []error
-	for _, item := range c.pendingStats {
-		ts := item.WindowEnd
+	for _, item := range c.pendingItems {
+		if item.Report == nil {
+			continue
+		}
+		ts := item.Report.WindowEnd
 		if ts <= 0 {
-			ts = item.WindowStart
+			ts = item.Report.WindowStart
 		}
 		if ts > 0 && nowUnix-ts > maxAgeSec {
-			delete(c.inFlight, item.ReportID)
+			delete(c.inFlight, item.Report.ReportID)
 			age := time.Duration(nowUnix-ts) * time.Second
 			auditErrs = append(auditErrs, fmt.Errorf(
 				"AUDIT: purged expired stats report id=%s window_end=%d age=%s retention=%s",
-				item.ReportID, ts, age, c.statsRetention,
+				item.Report.ReportID, ts, age, c.statsRetention,
 			))
 			continue
 		}
 		kept = append(kept, item)
 	}
 	if len(auditErrs) > 0 {
-		c.pendingStats = kept
+		c.pendingItems = kept
 		c.recomputeStatsBytesLocked()
 	}
 	return auditErrs
@@ -614,12 +996,14 @@ func (c *Client) purgeExpiredStatsLocked(now time.Time) []error {
 func (c *Client) snapshotPendingStats() []*protocol.StatsReportPayload {
 	c.statsMu.Lock()
 	defer c.statsMu.Unlock()
-	if len(c.pendingStats) == 0 {
+	if len(c.pendingItems) == 0 {
 		return nil
 	}
-	out := make([]*protocol.StatsReportPayload, len(c.pendingStats))
-	for i, item := range c.pendingStats {
-		out[i] = cloneStatsPayload(item)
+	out := make([]*protocol.StatsReportPayload, 0, len(c.pendingItems))
+	for _, item := range c.pendingItems {
+		if item.Report != nil {
+			out = append(out, cloneStatsPayload(item.Report))
+		}
 	}
 	return out
 }
@@ -636,21 +1020,62 @@ func (c *Client) loadStatsQueue() {
 		}
 		return
 	}
-	var items []*protocol.StatsReportPayload
-	if err := json.Unmarshal(data, &items); err != nil {
-		c.reportErr(fmt.Errorf("decode stats queue %s: %w", path, err))
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		return
 	}
 
+	var items []QueuedStatsItem
+	var staged *protocol.StatsReportPayload
+	var extBase json.RawMessage
+	migrated := false
+
+	if trimmed[0] == '{' {
+		var ck TelemetryCheckpoint
+		if err := json.Unmarshal(trimmed, &ck); err != nil {
+			c.reportErr(fmt.Errorf("decode telemetry checkpoint %s: %w", path, err))
+			return
+		}
+		items = ck.Items
+		if hasStatsContent(ck.StagedReport) {
+			staged = ck.StagedReport
+		}
+		extBase = ck.ExternalBaseline
+	} else {
+		var legacy []*protocol.StatsReportPayload
+		if err := json.Unmarshal(trimmed, &legacy); err != nil {
+			c.reportErr(fmt.Errorf("decode legacy stats queue %s: %w", path, err))
+			return
+		}
+		items = make([]QueuedStatsItem, 0, len(legacy))
+		for _, rep := range legacy {
+			if rep != nil {
+				items = append(items, QueuedStatsItem{Report: rep})
+			}
+		}
+		migrated = true
+	}
+
 	c.statsMu.Lock()
-	c.pendingStats = items
+	c.pendingItems = items
+	c.stagedReport = staged
+	c.externalBaseline = append(json.RawMessage(nil), extBase...)
 	c.recomputeStatsBytesLocked()
 	expired := c.purgeExpiredStatsLocked(c.nowFn().UTC())
 	var saveErr error
-	if len(expired) > 0 {
+	if len(expired) > 0 || migrated {
+		c.checkpointDirty = true
 		saveErr = c.saveStatsQueueLocked()
-	} else if encoded, merr := json.Marshal(c.pendingStats); merr == nil {
-		c.lastSavedStatsJSON = encoded
+	} else {
+		ck := TelemetryCheckpoint{
+			Version:          telemetryCheckpointVersion,
+			Items:            c.pendingItems,
+			StagedReport:     c.stagedReport,
+			ExternalBaseline: c.externalBaseline,
+		}
+		if encoded, merr := json.Marshal(ck); merr == nil {
+			c.lastSavedStatsJSON = encoded
+		}
 	}
 	c.statsMu.Unlock()
 
@@ -658,49 +1083,66 @@ func (c *Client) loadStatsQueue() {
 		c.reportErr(expErr)
 	}
 	if saveErr != nil {
-		c.reportErr(fmt.Errorf("persist stats queue after expiry purge: %w", saveErr))
+		c.reportErr(fmt.Errorf("persist stats checkpoint after load: %w", saveErr))
 	}
 }
 
 func (c *Client) saveStatsQueueLocked() error {
 	path := strings.TrimSpace(c.cfg.StatsQueuePath)
 	if path == "" {
+		c.checkpointDirty = false
 		return nil
 	}
-	data, err := json.Marshal(c.pendingStats)
+	items := c.pendingItems
+	if items == nil {
+		items = []QueuedStatsItem{}
+	}
+	var staged *protocol.StatsReportPayload
+	if hasStatsContent(c.stagedReport) {
+		staged = c.stagedReport
+	}
+	ck := TelemetryCheckpoint{
+		Version:          telemetryCheckpointVersion,
+		Items:            items,
+		StagedReport:     staged,
+		ExternalBaseline: c.externalBaseline,
+	}
+	data, err := json.Marshal(ck)
 	if err != nil {
-		return fmt.Errorf("marshal stats queue: %w", err)
+		return fmt.Errorf("marshal telemetry checkpoint: %w", err)
 	}
 	if bytes.Equal(data, c.lastSavedStatsJSON) {
+		c.checkpointDirty = false
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("mkdir stats queue dir: %w", err)
+		return fmt.Errorf("mkdir telemetry checkpoint dir: %w", err)
 	}
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
-		return fmt.Errorf("open temp stats queue: %w", err)
+		return fmt.Errorf("open temp telemetry checkpoint: %w", err)
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
-		return fmt.Errorf("write temp stats queue: %w", err)
+		return fmt.Errorf("write temp telemetry checkpoint: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
-		return fmt.Errorf("sync temp stats queue: %w", err)
+		return fmt.Errorf("sync temp telemetry checkpoint: %w", err)
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("close temp stats queue: %w", err)
+		return fmt.Errorf("close temp telemetry checkpoint: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("rename stats queue: %w", err)
+		return fmt.Errorf("rename telemetry checkpoint: %w", err)
 	}
 	c.lastSavedStatsJSON = data
+	c.checkpointDirty = false
 	return nil
 }
 
@@ -753,6 +1195,53 @@ func (c *Client) applyDynamicAck(info RegisterAckInfo) {
 	if c.cfg.OnRegisterAck != nil {
 		c.cfg.OnRegisterAck(info)
 	}
+	if c.cfg.OnDynamicAck != nil {
+		c.cfg.OnDynamicAck(info)
+	}
+}
+
+func hasDynamicAckFields(info RegisterAckInfo) bool {
+	return info.ServerID > 0 ||
+		info.Role != "" ||
+		info.CommMode != "" ||
+		info.XrayMode != "" ||
+		info.AgentDomain != "" ||
+		len(info.BackupMasterURLs) > 0 ||
+		info.ConfigVersion > 0 ||
+		info.HeartbeatIntervalSec > 0 ||
+		info.StatsIntervalSec > 0 ||
+		info.PullIntervalSec > 0 ||
+		info.TrafficLimitBytes > 0 ||
+		info.NeedConfigSync
+}
+
+func registerAckInfoFromPayload(ack protocol.AgentRegisterAckPayload) RegisterAckInfo {
+	return RegisterAckInfo{
+		ServerID:             ack.ServerID,
+		Role:                 ack.Role,
+		CommMode:             ack.CommMode,
+		XrayMode:             ack.XrayMode,
+		AgentDomain:          ack.AgentDomain,
+		BackupMasterURLs:     ack.BackupMasterURLs,
+		ConfigVersion:        ack.ConfigVersion,
+		HeartbeatIntervalSec: ack.HeartbeatIntervalSec,
+		StatsIntervalSec:     ack.StatsIntervalSec,
+		PullIntervalSec:      ack.PullIntervalSec,
+		TrafficLimitBytes:    ack.TrafficLimitBytes,
+		NeedConfigSync:       ack.NeedConfigSync,
+	}
+}
+
+func (c *Client) handleRegisterAckEnvelope(env protocol.Envelope) error {
+	ack, err := protocol.DecodePayload[protocol.AgentRegisterAckPayload](env)
+	if err != nil {
+		return fmt.Errorf("invalid register_ack: %w", err)
+	}
+	if ack.Accepted != nil && !*ack.Accepted {
+		return fmt.Errorf("registration rejected: %s", ack.Message)
+	}
+	c.applyDynamicAck(registerAckInfoFromPayload(ack))
+	return nil
 }
 
 // Send queues an uplink envelope for delivery (WS immediate queue, HTTP /api/agent/report, Pull /api/agent/pull-report).
@@ -805,6 +1294,13 @@ func (c *Client) reportErr(err error) {
 	}
 }
 
+func (c *Client) xrayVersion() string {
+	if c.cfg.XrayVersionFn != nil {
+		return strings.TrimSpace(c.cfg.XrayVersionFn())
+	}
+	return strings.TrimSpace(c.cfg.XrayVersion)
+}
+
 func (c *Client) buildRegisterEnvelope() (protocol.Envelope, error) {
 	host, _ := os.Hostname()
 	xrayMode := c.cfg.XrayMode
@@ -825,9 +1321,10 @@ func (c *Client) buildRegisterEnvelope() (protocol.Envelope, error) {
 	}
 	return protocol.NewEnvelope(id, protocol.TypeAgentRegister, serverID, c.seq.Add(1), "", protocol.AgentRegisterPayload{
 		AgentVersion:  c.cfg.Version,
+		BootID:        c.instanceID,
 		Role:          role,
 		XrayMode:      xrayMode,
-		XrayVersion:   c.cfg.XrayVersion,
+		XrayVersion:   c.xrayVersion(),
 		OS:            runtime.GOOS,
 		Arch:          runtime.GOARCH,
 		Hostname:      host,
@@ -853,6 +1350,7 @@ func (c *Client) buildHeartbeatEnvelope() (protocol.Envelope, error) {
 		return protocol.Envelope{}, err
 	}
 	return protocol.NewEnvelope(id, protocol.TypeAgentHeartbeat, c.ServerID(), c.seq.Add(1), "", protocol.AgentHeartbeatPayload{
+		BootID:        c.instanceID,
 		UptimeSec:     int64(metrics.UptimeSec),
 		CPUPct:        metrics.CPUPercent,
 		MemUsed:       metrics.MemUsedB,
@@ -864,6 +1362,8 @@ func (c *Client) buildHeartbeatEnvelope() (protocol.Envelope, error) {
 		NICTxBytes:    metrics.NetTxBytes,
 		XrayRunning:   running,
 		XrayMode:      mode,
+		AgentVersion:  strings.TrimSpace(c.cfg.Version),
+		XrayVersion:   c.xrayVersion(),
 		ConfigVersion: c.ConfigVersion(),
 		ConfigHash:    c.ConfigHash(),
 		ActiveConns:   activeConns,
@@ -1040,29 +1540,10 @@ func (c *Client) runWSSession(ctx context.Context, endpoint string) error {
 				return
 			}
 			if env.Type == protocol.TypeAgentRegisterAck {
-				ack, err := protocol.DecodePayload[protocol.AgentRegisterAckPayload](env)
-				if err != nil {
-					errCh <- fmt.Errorf("invalid register_ack: %w", err)
+				if err := c.handleRegisterAckEnvelope(env); err != nil {
+					errCh <- err
 					return
 				}
-				if ack.Accepted != nil && !*ack.Accepted {
-					errCh <- fmt.Errorf("registration rejected: %s", ack.Message)
-					return
-				}
-				c.applyDynamicAck(RegisterAckInfo{
-					ServerID:             ack.ServerID,
-					Role:                 ack.Role,
-					CommMode:             ack.CommMode,
-					XrayMode:             ack.XrayMode,
-					AgentDomain:          ack.AgentDomain,
-					BackupMasterURLs:     ack.BackupMasterURLs,
-					ConfigVersion:        ack.ConfigVersion,
-					HeartbeatIntervalSec: ack.HeartbeatIntervalSec,
-					StatsIntervalSec:     ack.StatsIntervalSec,
-					PullIntervalSec:      ack.PullIntervalSec,
-					TrafficLimitBytes:    ack.TrafficLimitBytes,
-					NeedConfigSync:       ack.NeedConfigSync,
-				})
 				continue
 			}
 			if env.Type == protocol.TypeStatsReportAck {
@@ -1189,47 +1670,118 @@ func (c *Client) flushWSStats(writeEnv func(protocol.Envelope) error) error {
 	now := c.nowFn().UTC()
 	c.statsMu.Lock()
 	expired := c.purgeExpiredStatsLocked(now)
-	var saveErr error
-	if len(expired) > 0 {
-		saveErr = c.saveStatsQueueLocked()
+	if c.checkpointDirty || len(expired) > 0 {
+		if len(expired) > 0 {
+			c.checkpointDirty = true
+		}
+		if err := c.saveStatsQueueLocked(); err != nil {
+			c.statsMu.Unlock()
+			for _, expErr := range expired {
+				c.reportErr(expErr)
+			}
+			c.reportErr(fmt.Errorf("persist dirty checkpoint before ws send: %w", err))
+			// Local disk errors MUST NOT kill the WS control session (CA1-C05).
+			return nil
+		}
+	}
+
+	type savedItemFlags struct {
+		idx      int
+		everSent bool
+		frozen   bool
+	}
+	type savedInFlight struct {
+		id    string
+		entry wsInFlightEntry
 	}
 
 	var toSend []*protocol.StatsReportPayload
+	var newlyMarked []string
+	var prevFlags []savedItemFlags
+	var prevInFlight []savedInFlight
+	prevDirty := c.checkpointDirty
+	frozenChanged := false
+
 	// 1. Retransmit timed-out in-flight reports oldest-first on the same connection.
-	for _, item := range c.pendingStats {
-		inf, ok := c.inFlight[item.ReportID]
+	for i := range c.pendingItems {
+		item := &c.pendingItems[i]
+		if item.Report == nil {
+			continue
+		}
+		inf, ok := c.inFlight[item.Report.ReportID]
 		if !ok {
 			continue
 		}
 		if !now.Before(inf.nextRetryAt) {
+			if !item.EverSent || !item.Frozen {
+				prevFlags = append(prevFlags, savedItemFlags{idx: i, everSent: item.EverSent, frozen: item.Frozen})
+				item.EverSent = true
+				item.Frozen = true
+				frozenChanged = true
+			}
+			prevInFlight = append(prevInFlight, savedInFlight{id: item.Report.ReportID, entry: *inf})
 			inf.retryCount++
 			inf.sentAt = now
 			inf.nextRetryAt = now.Add(c.retryBackoff(inf.retryCount))
-			toSend = append(toSend, cloneStatsPayload(item))
+			toSend = append(toSend, cloneStatsPayload(item.Report))
 		}
 	}
 	// 2. Fill remaining in-flight window with oldest unsent reports.
-	for _, item := range c.pendingStats {
+	for i := range c.pendingItems {
 		if len(c.inFlight) >= c.maxInFlight {
 			break
 		}
-		if _, ok := c.inFlight[item.ReportID]; ok {
+		item := &c.pendingItems[i]
+		if item.Report == nil {
 			continue
 		}
-		c.inFlight[item.ReportID] = &wsInFlightEntry{
+		if _, ok := c.inFlight[item.Report.ReportID]; ok {
+			continue
+		}
+		if !item.EverSent || !item.Frozen {
+			prevFlags = append(prevFlags, savedItemFlags{idx: i, everSent: item.EverSent, frozen: item.Frozen})
+			item.EverSent = true
+			item.Frozen = true
+			frozenChanged = true
+		}
+		c.inFlight[item.Report.ReportID] = &wsInFlightEntry{
 			sentAt:      now,
 			nextRetryAt: now.Add(c.ackTimeout),
 			retryCount:  0,
 		}
-		toSend = append(toSend, cloneStatsPayload(item))
+		newlyMarked = append(newlyMarked, item.Report.ReportID)
+		toSend = append(toSend, cloneStatsPayload(item.Report))
+	}
+
+	// Persist EverSent/Frozen BEFORE transmitting any bytes on the wire.
+	if frozenChanged {
+		c.checkpointDirty = true
+		if err := c.saveStatsQueueLocked(); err != nil {
+			for _, sf := range prevFlags {
+				c.pendingItems[sf.idx].EverSent = sf.everSent
+				c.pendingItems[sf.idx].Frozen = sf.frozen
+			}
+			for _, si := range prevInFlight {
+				cp := si.entry
+				c.inFlight[si.id] = &cp
+			}
+			for _, id := range newlyMarked {
+				delete(c.inFlight, id)
+			}
+			c.checkpointDirty = prevDirty
+			c.statsMu.Unlock()
+			for _, expErr := range expired {
+				c.reportErr(expErr)
+			}
+			c.reportErr(fmt.Errorf("persist frozen checkpoint before ws send: %w", err))
+			// Local disk errors MUST NOT kill the WS control session (CA1-C05).
+			return nil
+		}
 	}
 	c.statsMu.Unlock()
 
 	for _, expErr := range expired {
 		c.reportErr(expErr)
-	}
-	if saveErr != nil {
-		c.reportErr(fmt.Errorf("persist stats queue after expiry purge: %w", saveErr))
 	}
 
 	for _, rep := range toSend {
@@ -1248,20 +1800,67 @@ func (c *Client) pushStats(ctx context.Context, path string) {
 	c.collectAndEnqueueStats()
 	c.statsMu.Lock()
 	expired := c.purgeExpiredStatsLocked(c.nowFn().UTC())
-	var saveErr error
-	if len(expired) > 0 {
-		saveErr = c.saveStatsQueueLocked()
+	if c.checkpointDirty || len(expired) > 0 {
+		if len(expired) > 0 {
+			c.checkpointDirty = true
+		}
+		if err := c.saveStatsQueueLocked(); err != nil {
+			c.statsMu.Unlock()
+			for _, expErr := range expired {
+				c.reportErr(expErr)
+			}
+			c.reportErr(fmt.Errorf("persist dirty checkpoint before http/pull send: %w", err))
+			return
+		}
+	}
+	ids := make([]string, 0, len(c.pendingItems))
+	for _, item := range c.pendingItems {
+		if item.Report != nil && item.Report.ReportID != "" {
+			ids = append(ids, item.Report.ReportID)
+		}
 	}
 	c.statsMu.Unlock()
 	for _, expErr := range expired {
 		c.reportErr(expErr)
 	}
-	if saveErr != nil {
-		c.reportErr(fmt.Errorf("persist stats queue after expiry purge: %w", saveErr))
-	}
 
-	for _, pending := range c.snapshotPendingStats() {
-		env, err := c.newStatsEnvelope(pending)
+	for _, id := range ids {
+		c.statsMu.Lock()
+		if c.checkpointDirty {
+			if err := c.saveStatsQueueLocked(); err != nil {
+				c.statsMu.Unlock()
+				c.reportErr(fmt.Errorf("persist dirty checkpoint before send: %w", err))
+				return
+			}
+		}
+		var rep *protocol.StatsReportPayload
+		frozenChanged := false
+		for i := range c.pendingItems {
+			item := &c.pendingItems[i]
+			if item.Report != nil && item.Report.ReportID == id {
+				if !item.EverSent || !item.Frozen {
+					item.EverSent = true
+					item.Frozen = true
+					frozenChanged = true
+				}
+				rep = cloneStatsPayload(item.Report)
+				break
+			}
+		}
+		if frozenChanged {
+			c.checkpointDirty = true
+			if err := c.saveStatsQueueLocked(); err != nil {
+				c.statsMu.Unlock()
+				c.reportErr(fmt.Errorf("persist frozen checkpoint before http/pull send: %w", err))
+				return
+			}
+		}
+		c.statsMu.Unlock()
+		if rep == nil {
+			continue
+		}
+
+		env, err := c.newStatsEnvelope(rep)
 		if err != nil {
 			return
 		}
@@ -1271,7 +1870,7 @@ func (c *Client) pushStats(ctx context.Context, path string) {
 			return
 		}
 		c.endpoints.RecordSuccess()
-		c.ackStats(pending.ReportID)
+		c.ackStats(rep.ReportID)
 	}
 }
 
@@ -1281,11 +1880,21 @@ func (c *Client) httpTick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := c.postEnvelope(ctx, endpoint, "/api/agent/heartbeat", hbEnv); err != nil {
+	respBody, err := c.postEnvelopeResponse(ctx, endpoint, "/api/agent/heartbeat", hbEnv)
+	if err != nil {
 		c.endpoints.RecordFailure()
 		return err
 	}
 	c.endpoints.RecordSuccess()
+	if trimmed := bytes.TrimSpace(respBody); len(trimmed) > 0 && trimmed[0] == '{' {
+		var ack protocol.AgentRegisterAckPayload
+		if err := json.Unmarshal(trimmed, &ack); err == nil {
+			info := registerAckInfoFromPayload(ack)
+			if hasDynamicAckFields(info) {
+				c.applyDynamicAck(info)
+			}
+		}
+	}
 
 	cmds, err := c.getCommands(ctx, endpoint)
 	if err != nil {
@@ -1295,6 +1904,12 @@ func (c *Client) httpTick(ctx context.Context) error {
 	c.endpoints.RecordSuccess()
 
 	for _, cmd := range cmds {
+		if cmd.Type == protocol.TypeAgentRegisterAck {
+			if err := c.handleRegisterAckEnvelope(cmd); err != nil {
+				c.reportErr(err)
+			}
+			continue
+		}
 		if c.cfg.Handler == nil {
 			continue
 		}
@@ -1331,10 +1946,13 @@ type PullConfigResponse struct {
 
 func (c *Client) runPullLoop(ctx context.Context) error {
 	c.cfgMu.RLock()
+	hbDur := c.hbInterval
 	pullDur := c.pullInterval
 	stDur := c.statsInterval
 	c.cfgMu.RUnlock()
 
+	hbTicker := time.NewTicker(hbDur)
+	defer hbTicker.Stop()
 	ticker := time.NewTicker(pullDur)
 	defer ticker.Stop()
 	stTicker := time.NewTicker(stDur)
@@ -1348,6 +1966,8 @@ func (c *Client) runPullLoop(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-hbTicker.C:
+			c.pushPullHeartbeat(ctx)
 		case <-ticker.C:
 			if err := c.pullOnce(ctx); err != nil {
 				c.reportErr(err)
@@ -1358,12 +1978,48 @@ func (c *Client) runPullLoop(ctx context.Context) error {
 	}
 }
 
+func (c *Client) pushPullHeartbeat(ctx context.Context) {
+	hbEnv, err := c.buildHeartbeatEnvelope()
+	if err != nil {
+		c.reportErr(err)
+		return
+	}
+	if err := c.postEnvelope(ctx, c.endpoints.Current(), "/api/agent/pull-report", hbEnv); err != nil {
+		c.endpoints.RecordFailure()
+		c.reportErr(err)
+		return
+	}
+	c.endpoints.RecordSuccess()
+}
+
 func (c *Client) pullOnce(ctx context.Context) error {
 	const signPath = "/api/agent/config"
 	const reportPath = "/api/agent/pull-report"
 	endpoint := c.endpoints.Current()
 	ver := c.ConfigVersion()
-	reqURL := endpoint + signPath + "?version=" + strconv.FormatInt(ver, 10)
+	q := url.Values{}
+	q.Set("version", strconv.FormatInt(ver, 10))
+	if av := strings.TrimSpace(c.cfg.Version); av != "" {
+		q.Set("agent_version", av)
+	}
+	if xv := c.xrayVersion(); xv != "" {
+		q.Set("xray_version", xv)
+	}
+	mode := strings.TrimSpace(c.cfg.XrayMode)
+	if c.cfg.XrayStatusFn != nil {
+		m, running, _, _ := c.cfg.XrayStatusFn()
+		if strings.TrimSpace(m) != "" {
+			mode = strings.TrimSpace(m)
+		}
+		q.Set("xray_running", strconv.FormatBool(running))
+	}
+	if mode != "" {
+		q.Set("xray_mode", mode)
+	}
+	if c.instanceID != "" {
+		q.Set("boot_id", c.instanceID)
+	}
+	reqURL := endpoint + signPath + "?" + q.Encode()
 
 	// Sign canonical path without query string to match Master r.URL.Path.
 	headers, err := protocol.SignRequest(c.cfg.Secret, c.cfg.Token, http.MethodGet, signPath, nil, time.Now(), "")
@@ -1419,12 +2075,26 @@ func (c *Client) pullOnce(ctx context.Context) error {
 		return nil
 	}
 
+	c.cfgMu.RLock()
+	role := c.role
+	c.cfgMu.RUnlock()
+	xrayMode := strings.TrimSpace(pr.XrayMode)
+	if xrayMode == "" && c.cfg.XrayStatusFn != nil {
+		if m, _, _, _ := c.cfg.XrayStatusFn(); strings.TrimSpace(m) != "" {
+			xrayMode = strings.TrimSpace(m)
+		}
+	}
+	if xrayMode == "" {
+		xrayMode = strings.TrimSpace(c.cfg.XrayMode)
+	}
+	xrayAllowed := protocol.AllowsXray(role) && !strings.EqualFold(xrayMode, "disabled")
+
 	fullCfg := pr.Config
 	if len(fullCfg) == 0 {
 		fullCfg = pr.ConfigJSON
 	}
 	appliedFullVer := int64(0)
-	if !pr.UpToDate && len(fullCfg) > 0 {
+	if xrayAllowed && !pr.UpToDate && len(fullCfg) > 0 {
 		id, _ := protocol.GenerateNonce()
 		env, err := protocol.NewEnvelope(id, protocol.TypeXrayConfigSync, c.ServerID(), c.seq.Add(1), "", protocol.XrayConfigSyncPayload{
 			Mode:       "full",
@@ -1462,7 +2132,8 @@ func (c *Client) pullOnce(ctx context.Context) error {
 			}
 		}
 	}
-	if pr.RateLimits != nil {
+	appliedRateLimitVer := int64(0)
+	if xrayAllowed && pr.RateLimits != nil {
 		id, _ := protocol.GenerateNonce()
 		env, err := protocol.NewEnvelope(id, protocol.TypeRateLimitPush, c.ServerID(), c.seq.Add(1), "", pr.RateLimits)
 		if err == nil {
@@ -1470,16 +2141,35 @@ func (c *Client) pullOnce(ctx context.Context) error {
 			if herr != nil {
 				c.reportErr(herr)
 			}
+			rlOK := herr == nil
 			if reply != nil {
+				if res, derr := protocol.DecodePayload[protocol.RateLimitAckPayload](*reply); derr == nil {
+					rlOK = rlOK && res.OK
+				}
 				c.fillReplyMeta(reply, env.ID)
 				_ = c.postEnvelope(ctx, endpoint, reportPath, *reply)
+			}
+			if rlOK && pr.RateLimits.Version > 0 {
+				appliedRateLimitVer = pr.RateLimits.Version
 			}
 		}
 	}
 	for _, cmd := range pr.PendingCommands {
+		if cmd.Type == protocol.TypeAgentRegisterAck {
+			if err := c.handleRegisterAckEnvelope(cmd); err != nil {
+				c.reportErr(err)
+			}
+			continue
+		}
 		if appliedFullVer > 0 && cmd.Type == protocol.TypeXrayConfigSync {
 			if p, derr := protocol.DecodePayload[protocol.XrayConfigSyncPayload](cmd); derr == nil && int64(p.Version) <= appliedFullVer {
 				c.reportErr(fmt.Errorf("skipped stale pending xray.config.sync v%d <= applied full config v%d", int64(p.Version), appliedFullVer))
+				continue
+			}
+		}
+		if appliedRateLimitVer > 0 && cmd.Type == protocol.TypeRateLimitPush {
+			if p, derr := protocol.DecodePayload[protocol.RateLimitPushPayload](cmd); derr == nil && p.Version > 0 && p.Version <= appliedRateLimitVer {
+				c.reportErr(fmt.Errorf("skipped stale pending ratelimit.push v%d <= applied snapshot v%d", p.Version, appliedRateLimitVer))
 				continue
 			}
 		}
@@ -1496,41 +2186,52 @@ func (c *Client) pullOnce(ctx context.Context) error {
 }
 
 func (c *Client) postEnvelope(ctx context.Context, endpoint, path string, env protocol.Envelope) error {
+	_, err := c.postEnvelopeResponse(ctx, endpoint, path, env)
+	return err
+}
+
+func (c *Client) postEnvelopeResponse(ctx context.Context, endpoint, path string, env protocol.Envelope) ([]byte, error) {
 	body, err := json.Marshal(env)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	headers, err := protocol.SignRequest(c.cfg.Secret, c.cfg.Token, http.MethodPost, path, body, time.Now(), "")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	headers.Set("Content-Type", "application/json")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+path, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header = headers
 
 	resp, err := c.httpCli.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("POST %s HTTP %d", path, resp.StatusCode)
+		return nil, fmt.Errorf("POST %s HTTP %d", path, resp.StatusCode)
 	}
-	return nil
+	return respBody, nil
 }
 
 func (c *Client) getCommands(ctx context.Context, endpoint string) ([]protocol.Envelope, error) {
 	const path = "/api/agent/commands"
+	reqURL := endpoint + path
+	if c.instanceID != "" {
+		reqURL += "?boot_id=" + url.QueryEscape(c.instanceID)
+	}
+	// Sign canonical path without query string to match Master r.URL.Path.
 	headers, err := protocol.SignRequest(c.cfg.Secret, c.cfg.Token, http.MethodGet, path, nil, time.Now(), "")
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return nil, err
 	}

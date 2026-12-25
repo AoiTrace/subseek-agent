@@ -69,6 +69,7 @@ jobs:
               -o "${OUT}" ./cmd/subseek-agent
           done
           (cd dist && sha256sum subseek-agent-* > checksums.txt)
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
           cat dist/checksums.txt
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -96,6 +97,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute Docker build version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -115,6 +127,6 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ steps.version.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
