@@ -85,9 +85,9 @@ func TestM1SplitFirstChunkFrozenEvenBelowMaxSingle(t *testing.T) {
 	}
 }
 
-// CA1-C06: Empty queue with single minimal entry larger than MaxPendingStatsBytes MUST
-// make forward progress (admit that single minimal entry as Frozen=true) instead of deadlocking at 0/N;
-// and oversized single entry > 2 MiB is slimmed by clearing OnlineIPDetails and truncating IPs to <= 64.
+// CA1-C06 / R4-02: Oversized single entry is progressively slimmed (OnlineIPDetails cleared,
+// OnlineIPs capped 64 -> 16 -> 0) so it fits within MaxPendingStatsBytes without any
+// over-budget bypass; an impossibly tiny budget returns ErrStatsQueueFull cleanly.
 func TestCA1C06EmptyQueueForwardProgressAndSlimming(t *testing.T) {
 	now := time.Now().UTC().Unix()
 
@@ -99,8 +99,8 @@ func TestCA1C06EmptyQueueForwardProgressAndSlimming(t *testing.T) {
 			Mode:                 "ws",
 			MasterURL:            "http://127.0.0.1:1",
 			MaxPendingStats:      10,
-			MaxPendingStatsBytes: 256,
-			MaxSingleReportBytes: 256,
+			MaxPendingStatsBytes: 360,
+			MaxSingleReportBytes: 360,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -120,24 +120,26 @@ func TestCA1C06EmptyQueueForwardProgressAndSlimming(t *testing.T) {
 				OnlineIPs:  ips,
 			}},
 		}
-		if statsReportByteSize(rep) <= 256 {
-			t.Fatalf("test setup invariant: report size=%d must exceed budget 256", statsReportByteSize(rep))
+		if statsReportByteSize(rep) <= 360 {
+			t.Fatalf("test setup invariant: report size=%d must exceed budget 360", statsReportByteSize(rep))
 		}
 
 		if err := cli.StageAndCommitStats(rep, nil, false); err != nil {
-			// Returning backpressure error is fine only if there is remaining staged data;
-			// here there is only 1 entry so it must be admitted cleanly!
-			t.Fatalf("CA1-C06 FAILED: empty queue deadlocked on single oversized entry: %v", err)
+			t.Fatalf("CA1-C06 FAILED: slimmed single entry failed to fit within 360B budget: %v", err)
 		}
 		cli.statsMu.Lock()
 		gotCount := len(cli.pendingItems)
 		frozen := gotCount == 1 && cli.pendingItems[0].Frozen
+		ckSize := checkpointEncodedSize(cli.pendingItems, cli.stagedReport, cli.externalBaseline)
 		cli.statsMu.Unlock()
 		if gotCount != 1 || !frozen {
 			t.Fatalf("CA1-C06 FAILED: expected 1 frozen admitted entry on empty queue, got count=%d frozen=%v", gotCount, frozen)
 		}
+		if ckSize > 360 {
+			t.Fatalf("R4-02 FAILED: admitted checkpoint size=%d exceeded strict budget 360", ckSize)
+		}
 
-		// A second entry arriving while the oversized entry occupies the queue MUST stay staged (no piling on).
+		// A second entry arriving while the slimmed entry occupies the queue MUST stay out (no piling on).
 		_ = cli.StageAndCommitStats(&protocol.StatsReportPayload{
 			WindowStart: now,
 			WindowEnd:   now + 5,
@@ -145,6 +147,27 @@ func TestCA1C06EmptyQueueForwardProgressAndSlimming(t *testing.T) {
 		}, nil, false)
 		if cli.PendingStatsCount() != 1 {
 			t.Fatalf("expected second entry held back while oversized entry awaits ACK, got pending=%d", cli.PendingStatsCount())
+		}
+
+		// Impossibly tiny budget (smaller than minimal core billing record) MUST reject without bypassing.
+		tinyCli, err := NewClient(ClientConfig{
+			ServerID:             1,
+			Token:                "t",
+			Secret:               "s",
+			Mode:                 "ws",
+			MasterURL:            "http://127.0.0.1:1",
+			MaxPendingStats:      10,
+			MaxPendingStatsBytes: 128,
+			MaxSingleReportBytes: 128,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tinyCli.StageAndCommitStats(rep, nil, false); err == nil {
+			t.Fatal("R4-02 FAILED: empty queue bypassed 128B budget for oversized minimal entry")
+		}
+		if tinyCli.PendingStatsCount() != 0 {
+			t.Fatalf("R4-02 FAILED: expected 0 items under impossible 128B budget, got %d", tinyCli.PendingStatsCount())
 		}
 	})
 

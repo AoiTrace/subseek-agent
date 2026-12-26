@@ -212,11 +212,12 @@ func (l *ConnLease) Release() {
 // Registry maintains per-user rate limit policies, active connection leases,
 // online IP tables, traffic deltas, and the VisionLimiterHook bridge.
 type Registry struct {
-	applyMu            sync.Mutex
-	mu                 sync.RWMutex
-	users              map[string]*userState
-	lastAppliedVersion int64
-	nowFn              func() time.Time
+	applyMu             sync.Mutex
+	mu                  sync.RWMutex
+	users               map[string]*userState
+	lastAppliedVersion  int64
+	coldBootMaxDeltaVer int64
+	nowFn               func() time.Time
 }
 
 // NewRegistry creates a new thread-safe Registry.
@@ -279,9 +280,15 @@ func (r *Registry) ApplyPoliciesVersioned(version int64, replaceAll bool, polici
 
 	r.mu.RLock()
 	curVer := r.lastAppliedVersion
+	coldMax := r.coldBootMaxDeltaVer
 	r.mu.RUnlock()
-	if version > 0 && curVer > 0 && version < curVer {
-		return 0, false
+	if version > 0 {
+		if curVer > 0 && version < curVer {
+			return 0, false
+		}
+		if curVer == 0 && !replaceAll && coldMax > 0 && version < coldMax {
+			return 0, false
+		}
 	}
 
 	now := r.nowFn()
@@ -331,10 +338,22 @@ func (r *Registry) ApplyPoliciesVersioned(version int64, replaceAll bool, polici
 		}
 	}
 
-	if version > 0 && version > curVer && (replaceAll || curVer > 0 || version == 1) {
+	if version > 0 {
 		r.mu.Lock()
-		if version > r.lastAppliedVersion {
-			r.lastAppliedVersion = version
+		if replaceAll {
+			if version > r.lastAppliedVersion {
+				r.lastAppliedVersion = version
+			}
+			r.coldBootMaxDeltaVer = 0
+		} else if r.lastAppliedVersion > 0 {
+			if version > r.lastAppliedVersion {
+				r.lastAppliedVersion = version
+			}
+		} else if version == 1 {
+			r.lastAppliedVersion = 1
+			r.coldBootMaxDeltaVer = 0
+		} else if version > r.coldBootMaxDeltaVer {
+			r.coldBootMaxDeltaVer = version
 		}
 		r.mu.Unlock()
 	}
@@ -378,6 +397,37 @@ func (r *Registry) GetBucket(email string) *TokenBucket {
 	u := r.getOrCreateUser(baseEmail)
 	u.effectiveRate(r.nowFn())
 	return u.bucket
+}
+
+// RestoreTrafficDeltas losslessly restores unaccepted byte/peak deltas back into
+// the corresponding (baseEmail, inboundTag) flow counters under backpressure.
+func (r *Registry) RestoreTrafficDeltas(deltas []protocol.UserTrafficDelta) {
+	for _, d := range deltas {
+		if d.UpBytes <= 0 && d.DownBytes <= 0 && d.PeakUpBPS <= 0 && d.PeakDownBPS <= 0 {
+			continue
+		}
+		tag, baseEmail := resolveEmailAndTag(d.Email, d.InboundTag)
+		if baseEmail == "" {
+			continue
+		}
+		f := r.getOrCreateUser(baseEmail).getOrCreateFlow(tag)
+		if d.UpBytes > 0 {
+			f.upDelta.Add(d.UpBytes)
+		}
+		if d.DownBytes > 0 {
+			f.downDelta.Add(d.DownBytes)
+		}
+		if d.PeakUpBPS > 0 || d.PeakDownBPS > 0 {
+			f.rateMu.Lock()
+			if d.PeakUpBPS > f.peakUpBPS {
+				f.peakUpBPS = d.PeakUpBPS
+			}
+			if d.PeakDownBPS > f.peakDownBPS {
+				f.peakDownBPS = d.PeakDownBPS
+			}
+			f.rateMu.Unlock()
+		}
+	}
 }
 
 // AddUp records uplink bytes for email (supports composite "<inboundTag>::<email>")

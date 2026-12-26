@@ -307,6 +307,81 @@ func relayRulesOverlap(a, b protocol.ForwardRule) bool {
 	return a.ListenPort <= b.EffectiveListenPortEnd() && b.ListenPort <= a.EffectiveListenPortEnd()
 }
 
+type forwardDeltaKey struct {
+	ruleID        string
+	revision      int64
+	chainID       string
+	hopIndex      int
+	userPackageID int64
+}
+
+func mergeForwardClientIPs(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func mergeForwardDeltas(dst, src []protocol.ForwardTrafficDelta) []protocol.ForwardTrafficDelta {
+	if len(src) == 0 {
+		return dst
+	}
+	idx := make(map[forwardDeltaKey]int, len(dst))
+	for i, d := range dst {
+		idx[forwardDeltaKey{
+			ruleID:        d.RuleID,
+			revision:      d.Revision,
+			chainID:       d.ChainID,
+			hopIndex:      d.HopIndex,
+			userPackageID: d.UserPackageID,
+		}] = i
+	}
+	for _, s := range src {
+		if s.UpBytes == 0 && s.DownBytes == 0 && s.ActiveConns == 0 && len(s.ClientIPs) == 0 {
+			continue
+		}
+		k := forwardDeltaKey{
+			ruleID:        s.RuleID,
+			revision:      s.Revision,
+			chainID:       s.ChainID,
+			hopIndex:      s.HopIndex,
+			userPackageID: s.UserPackageID,
+		}
+		if i, ok := idx[k]; ok {
+			dst[i].UpBytes += s.UpBytes
+			dst[i].DownBytes += s.DownBytes
+			if s.ActiveConns > dst[i].ActiveConns {
+				dst[i].ActiveConns = s.ActiveConns
+			}
+			dst[i].ClientIPs = mergeForwardClientIPs(dst[i].ClientIPs, s.ClientIPs)
+			continue
+		}
+		cp := s
+		if len(s.ClientIPs) > 0 {
+			cp.ClientIPs = append([]string(nil), s.ClientIPs...)
+			sort.Strings(cp.ClientIPs)
+		}
+		idx[k] = len(dst)
+		dst = append(dst, cp)
+	}
+	return dst
+}
+
 func drainRuleDelta(ar *activeRelayRule) (protocol.ForwardTrafficDelta, bool) {
 	d, ok := ar.snapshotDeltaAndReset()
 	if !ok || (d.UpBytes == 0 && d.DownBytes == 0 && len(d.ClientIPs) == 0) {
@@ -433,7 +508,7 @@ func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) erro
 				needRecovery := false
 				e.mu.Lock()
 				if len(drained) > 0 {
-					e.pendingDeltas = append(e.pendingDeltas, drained...)
+					e.pendingDeltas = mergeForwardDeltas(e.pendingDeltas, drained)
 				}
 				for _, old := range stoppedB {
 					if restored, rerr := startRelayRule(runtimeCtx, old.rule, probeFn); rerr == nil {
@@ -469,7 +544,7 @@ func (e *RelayEngine) Sync(_ context.Context, rules []protocol.ForwardRule) erro
 	}
 	e.mu.Lock()
 	if len(drained) > 0 {
-		e.pendingDeltas = append(e.pendingDeltas, drained...)
+		e.pendingDeltas = mergeForwardDeltas(e.pendingDeltas, drained)
 	}
 	e.rules = nextRules
 	for id := range e.degraded {
@@ -952,11 +1027,17 @@ func (e *RelayEngine) Status() []protocol.ForwardRuleStatus {
 	return out
 }
 
-func (e *RelayEngine) Close() error {
+// DrainAndClose stops the recovery loop and all active rules, waits for every
+// connection goroutine to exit and flush its final bytes, and atomically returns
+// all aggregated pending and rule-level traffic deltas while clearing internal state.
+func (e *RelayEngine) DrainAndClose() []protocol.ForwardTrafficDelta {
 	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
 	e.mu.Lock()
 	rules := e.rules
 	cancel := e.runtimeCancel
+	drained := e.pendingDeltas
+	e.pendingDeltas = nil
 	e.rules = make(map[string]*activeRelayRule)
 	e.degraded = make(map[string]degradedRelayRule)
 	e.runtimeCtx = nil
@@ -965,10 +1046,22 @@ func (e *RelayEngine) Close() error {
 	if cancel != nil {
 		cancel()
 	}
-	e.syncMu.Unlock()
 	e.recoveryWG.Wait()
 	for _, ar := range rules {
 		ar.stop()
+		if d, ok := drainRuleDelta(ar); ok {
+			drained = mergeForwardDeltas(drained, []protocol.ForwardTrafficDelta{d})
+		}
+	}
+	return drained
+}
+
+func (e *RelayEngine) Close() error {
+	drained := e.DrainAndClose()
+	if len(drained) > 0 {
+		e.mu.Lock()
+		e.pendingDeltas = mergeForwardDeltas(e.pendingDeltas, drained)
+		e.mu.Unlock()
 	}
 	return nil
 }

@@ -13,11 +13,12 @@ import (
 // CounterBaseline stores the last durably reported monotonic counter snapshot
 // for an external Xray process (queried strictly with reset=false).
 type CounterBaseline struct {
-	Users         map[string][2]int64 `json:"users,omitempty"`
-	Inbounds      map[string][2]int64 `json:"inbounds,omitempty"`
-	Outbounds     map[string][2]int64 `json:"outbounds,omitempty"`
-	InstanceEpoch string              `json:"instance_epoch,omitempty"`
-	UpdatedAt     int64               `json:"updated_at,omitempty"`
+	Users              map[string][2]int64 `json:"users,omitempty"`
+	Inbounds           map[string][2]int64 `json:"inbounds,omitempty"`
+	Outbounds          map[string][2]int64 `json:"outbounds,omitempty"`
+	InstanceEpoch      string              `json:"instance_epoch,omitempty"`
+	UpdatedAt          int64               `json:"updated_at,omitempty"`
+	unknownEpochStreak int
 }
 
 func cloneCounterMap(in map[string][2]int64) map[string][2]int64 {
@@ -66,12 +67,25 @@ func counterMapsEqual(a, b map[string][2]int64) bool {
 	return true
 }
 
+const maxUnknownEpochStreak = 3
+
 // ExternalStatsBaseline tracks and atomically persists monotonic external Xray
 // counter baselines so deltas are computed losslessly without resetting Xray counters.
 type ExternalStatsBaseline struct {
 	mu    sync.Mutex
 	path  string
 	state CounterBaseline
+}
+
+func cloneCounterBaseline(st CounterBaseline) CounterBaseline {
+	return CounterBaseline{
+		Users:              cloneCounterMap(st.Users),
+		Inbounds:           cloneCounterMap(st.Inbounds),
+		Outbounds:          cloneCounterMap(st.Outbounds),
+		InstanceEpoch:      st.InstanceEpoch,
+		UpdatedAt:          st.UpdatedAt,
+		unknownEpochStreak: st.unknownEpochStreak,
+	}
 }
 
 // NewExternalStatsBaseline loads an existing baseline from path if present.
@@ -161,6 +175,7 @@ func (b *ExternalStatsBaseline) LoadJSON(raw json.RawMessage) error {
 		return fmt.Errorf("decode external stats baseline json: %w", err)
 	}
 	b.mu.Lock()
+	st.unknownEpochStreak = 0
 	b.state = st
 	b.mu.Unlock()
 	return nil
@@ -170,12 +185,9 @@ func (b *ExternalStatsBaseline) LoadJSON(raw json.RawMessage) error {
 // Used when the unified telemetry checkpoint owns atomic disk persistence.
 func (b *ExternalStatsBaseline) SetBaseline(next CounterBaseline) {
 	b.mu.Lock()
-	b.state = CounterBaseline{
-		Users:         cloneCounterMap(next.Users),
-		Inbounds:      cloneCounterMap(next.Inbounds),
-		Outbounds:     cloneCounterMap(next.Outbounds),
-		InstanceEpoch: next.InstanceEpoch,
-		UpdatedAt:     next.UpdatedAt,
+	b.state = cloneCounterBaseline(next)
+	if b.state.InstanceEpoch == "" {
+		b.state.unknownEpochStreak = 0
 	}
 	b.mu.Unlock()
 }
@@ -191,6 +203,8 @@ func (b *ExternalStatsBaseline) ComputeDeltas(
 // ComputeDeltasWithEpoch computes non-negative deltas against the current committed
 // baseline while using curEpoch ("<pid>:<starttime>") to detect restarts even when
 // new readings exceed the old baseline inside the first sampling window.
+// It is pure and never mutates b; callers commit next (including unknown-epoch hold
+// streak progression) via SetBaseline or Commit.
 func (b *ExternalStatsBaseline) ComputeDeltasWithEpoch(
 	users, inbounds, outbounds map[string][2]int64,
 	curEpoch string,
@@ -199,35 +213,61 @@ func (b *ExternalStatsBaseline) ComputeDeltasWithEpoch(
 	defer b.mu.Unlock()
 
 	curEpoch = strings.TrimSpace(curEpoch)
+	nextStreak := 0
+	if b.state.InstanceEpoch != "" && curEpoch == "" {
+		nextStreak = b.state.unknownEpochStreak + 1
+		if nextStreak < maxUnknownEpochStreak {
+			next = cloneCounterBaseline(b.state)
+			next.unknownEpochStreak = nextStreak
+			return nil, nil, nil, next
+		}
+		// Persistent /proc loss: explicitly degrade to epochless monotonic diffing so telemetry recovers.
+		nextStreak = 0
+	}
+
 	restarted := curEpoch != "" && b.state.InstanceEpoch != "" && curEpoch != b.state.InstanceEpoch
 	nextEpoch := curEpoch
-	if nextEpoch == "" {
-		nextEpoch = b.state.InstanceEpoch
-	}
 
 	userDeltas = computeCounterMapDelta(users, b.state.Users, restarted)
 	inboundDeltas = computeCounterMapDelta(inbounds, b.state.Inbounds, restarted)
 	outboundDeltas = computeCounterMapDelta(outbounds, b.state.Outbounds, restarted)
 	next = CounterBaseline{
-		Users:         cloneCounterMap(users),
-		Inbounds:      cloneCounterMap(inbounds),
-		Outbounds:     cloneCounterMap(outbounds),
-		InstanceEpoch: nextEpoch,
-		UpdatedAt:     time.Now().UTC().Unix(),
+		Users:              cloneCounterMap(users),
+		Inbounds:           cloneCounterMap(inbounds),
+		Outbounds:          cloneCounterMap(outbounds),
+		InstanceEpoch:      nextEpoch,
+		UpdatedAt:          time.Now().UTC().Unix(),
+		unknownEpochStreak: nextStreak,
 	}
 	return userDeltas, inboundDeltas, outboundDeltas, next
 }
 
-// Changed reports whether next differs from the currently committed counter maps or instance epoch.
-func (b *ExternalStatsBaseline) Changed(next CounterBaseline) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if next.InstanceEpoch != "" && next.InstanceEpoch != b.state.InstanceEpoch {
+func (b *ExternalStatsBaseline) persistedChangedLocked(next CounterBaseline) bool {
+	if next.InstanceEpoch != b.state.InstanceEpoch {
 		return true
 	}
 	return !counterMapsEqual(b.state.Users, next.Users) ||
 		!counterMapsEqual(b.state.Inbounds, next.Inbounds) ||
 		!counterMapsEqual(b.state.Outbounds, next.Outbounds)
+}
+
+// PersistedChanged reports whether next differs from the committed counter maps
+// or instance epoch (ignoring in-memory unknown-epoch hold streak updates).
+func (b *ExternalStatsBaseline) PersistedChanged(next CounterBaseline) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.persistedChangedLocked(next)
+}
+
+// Changed reports whether next differs from the currently committed baseline,
+// including in-memory unknown-epoch hold streak updates that must be applied via SetBaseline.
+func (b *ExternalStatsBaseline) Changed(next CounterBaseline) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if next.unknownEpochStreak != b.state.unknownEpochStreak {
+		return true
+	}
+	return b.persistedChangedLocked(next)
 }
 
 // Commit atomically persists next to disk (when a path is configured) and updates
@@ -236,12 +276,9 @@ func (b *ExternalStatsBaseline) Commit(next CounterBaseline) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	snap := CounterBaseline{
-		Users:         cloneCounterMap(next.Users),
-		Inbounds:      cloneCounterMap(next.Inbounds),
-		Outbounds:     cloneCounterMap(next.Outbounds),
-		InstanceEpoch: next.InstanceEpoch,
-		UpdatedAt:     next.UpdatedAt,
+	snap := cloneCounterBaseline(next)
+	if snap.InstanceEpoch == "" {
+		snap.unknownEpochStreak = 0
 	}
 	if snap.UpdatedAt == 0 {
 		snap.UpdatedAt = time.Now().UTC().Unix()

@@ -463,6 +463,10 @@ func (e *ExternalManager) EnsureExternalAPIConfigWithOverride(rawCfg []byte) ([]
 		return rawCfg, nil, nil
 	}
 
+	if err := checkConfDirLateOverrideConflicts(e.GetConfDir()); err != nil {
+		return rawCfg, nil, err
+	}
+
 	sib := scanConfDirAPI(e.GetConfDir(), port)
 	const defaultAPITag = "subseek-api"
 	const apiInTag = "subseek-api-in"
@@ -941,6 +945,52 @@ func buildAuthoritativeRouting(docRouting map[string]any, laterRoutings []map[st
 	}
 	merged["rules"] = rules
 	return merged
+}
+
+// checkConfDirLateOverrideConflicts reports user JSON files sorting lexically after
+// zz-subseek-api.json that define top-level "api" or "routing" keys, because Xray's
+// confdir Override semantics let them replace the managed subseek-api contract.
+func checkConfDirLateOverrideConflicts(confDir string) error {
+	if strings.TrimSpace(confDir) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(confDir)
+	if err != nil {
+		return nil
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	var conflicts []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(strings.ToLower(name), ".json") || name <= overrideAPIFileName {
+			continue
+		}
+		data, rerr := os.ReadFile(filepath.Join(confDir, name))
+		if rerr != nil {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal(data, &doc) != nil {
+			continue
+		}
+		var keys []string
+		if _, ok := doc["api"]; ok {
+			keys = append(keys, "api")
+		}
+		if _, ok := doc["routing"]; ok {
+			keys = append(keys, "routing")
+		}
+		if len(keys) > 0 {
+			conflicts = append(conflicts, fmt.Sprintf("%s (overrides %s)", name, strings.Join(keys, "/")))
+		}
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf("confdir override conflict: file(s) sorting lexically after %s override subseek-api contract: %s; rename them to sort before %s",
+			overrideAPIFileName, strings.Join(conflicts, ", "), overrideAPIFileName)
+	}
+	return nil
 }
 
 func scanConfDirAPI(confDir string, apiPort int) confDirAPIState {

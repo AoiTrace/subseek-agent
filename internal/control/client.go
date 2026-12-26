@@ -76,10 +76,11 @@ type ClientConfig struct {
 	StatsAckTimeout     time.Duration
 	StatsRetention      time.Duration
 	NowFn               func() time.Time
-	XrayStatusFn        func() (mode string, running bool, activeConns int, onlineUsers int)
-	ConfigVersionFn func() int64
-	ConfigHashFn    func() string
-	OnRegisterAck   func(RegisterAckInfo)
+	XrayStatusFn       func() (mode string, running bool, activeConns int, onlineUsers int)
+	ConfigVersionFn    func() int64
+	ConfigHashFn       func() string
+	RateLimitVersionFn func() int64
+	OnRegisterAck      func(RegisterAckInfo)
 	OnDynamicAck    func(RegisterAckInfo)
 	Handler         CommandHandler
 	OnError         func(error)
@@ -514,36 +515,70 @@ func hasStatsContent(p *protocol.StatsReportPayload) bool {
 		p.NICDelta.Tx != 0
 }
 
-func slimSingleEntry(rep *protocol.StatsReportPayload, maxSingle int) {
+func slimSingleEntry(rep *protocol.StatsReportPayload, maxSingle int) bool {
 	if rep == nil {
-		return
+		return false
 	}
 	hardLimit := maxSingle
 	if hardLimit <= 0 || hardLimit > defaultMaxSingleReportBytes {
 		hardLimit = defaultMaxSingleReportBytes
 	}
 	if statsReportByteSize(rep) <= hardLimit {
-		return
+		return false
 	}
+	slimmed := false
 	for i := range rep.UserDeltas {
-		rep.UserDeltas[i].OnlineIPDetails = nil
+		if len(rep.UserDeltas[i].OnlineIPDetails) > 0 {
+			rep.UserDeltas[i].OnlineIPDetails = nil
+			slimmed = true
+		}
 	}
 	if statsReportByteSize(rep) <= hardLimit {
-		return
+		return slimmed
 	}
-	for i := range rep.UserDeltas {
-		if len(rep.UserDeltas[i].OnlineIPs) > maxSlimIPs {
-			rep.UserDeltas[i].OnlineIPs = append([]string(nil), rep.UserDeltas[i].OnlineIPs[:maxSlimIPs]...)
+	for _, capIPs := range []int{maxSlimIPs, 16, 0} {
+		for i := range rep.UserDeltas {
+			if len(rep.UserDeltas[i].OnlineIPs) > capIPs {
+				if capIPs == 0 {
+					rep.UserDeltas[i].OnlineIPs = nil
+				} else {
+					rep.UserDeltas[i].OnlineIPs = append([]string(nil), rep.UserDeltas[i].OnlineIPs[:capIPs]...)
+				}
+				slimmed = true
+			}
+		}
+		for i := range rep.ForwardDeltas {
+			if len(rep.ForwardDeltas[i].ClientIPs) > capIPs {
+				if capIPs == 0 {
+					rep.ForwardDeltas[i].ClientIPs = nil
+				} else {
+					rep.ForwardDeltas[i].ClientIPs = append([]string(nil), rep.ForwardDeltas[i].ClientIPs[:capIPs]...)
+				}
+				slimmed = true
+			}
+		}
+		if statsReportByteSize(rep) <= hardLimit {
+			return slimmed
 		}
 	}
-	for i := range rep.ForwardDeltas {
-		if len(rep.ForwardDeltas[i].ClientIPs) > maxSlimIPs {
-			rep.ForwardDeltas[i].ClientIPs = append([]string(nil), rep.ForwardDeltas[i].ClientIPs[:maxSlimIPs]...)
-		}
-	}
+	return slimmed
+}
+
+type statsChunk struct {
+	report  *protocol.StatsReportPayload
+	slimmed bool
 }
 
 func splitStatsReport(p *protocol.StatsReportPayload, maxSingle int, nextID func() string) []*protocol.StatsReportPayload {
+	meta := splitStatsReportMeta(p, maxSingle, nextID)
+	out := make([]*protocol.StatsReportPayload, len(meta))
+	for i, ch := range meta {
+		out[i] = ch.report
+	}
+	return out
+}
+
+func splitStatsReportMeta(p *protocol.StatsReportPayload, maxSingle int, nextID func() string) []statsChunk {
 	if p == nil {
 		return nil
 	}
@@ -553,11 +588,11 @@ func splitStatsReport(p *protocol.StatsReportPayload, maxSingle int, nextID func
 	}
 	totalEntries := len(base.UserDeltas) + len(base.InboundDeltas) + len(base.ForwardDeltas)
 	if maxSingle <= 0 || totalEntries <= 1 || statsReportByteSize(base) <= maxSingle {
-		slimSingleEntry(base, maxSingle)
-		return []*protocol.StatsReportPayload{base}
+		slimmed := slimSingleEntry(base, maxSingle)
+		return []statsChunk{{report: base, slimmed: slimmed}}
 	}
 
-	var chunks []*protocol.StatsReportPayload
+	var chunks []statsChunk
 	cur := &protocol.StatsReportPayload{
 		ReportID:    base.ReportID,
 		WindowStart: base.WindowStart,
@@ -565,8 +600,8 @@ func splitStatsReport(p *protocol.StatsReportPayload, maxSingle int, nextID func
 		NICDelta:    base.NICDelta,
 	}
 	curEntries := 0
-	flushChunk := func() {
-		chunks = append(chunks, cur)
+	flushChunk := func(slimmed bool) {
+		chunks = append(chunks, statsChunk{report: cur, slimmed: slimmed})
 		cur = &protocol.StatsReportPayload{
 			ReportID:    nextID(),
 			WindowStart: base.WindowStart,
@@ -582,20 +617,24 @@ func splitStatsReport(p *protocol.StatsReportPayload, maxSingle int, nextID func
 			// Emit NICDelta separately so the single entry stays strictly minimal.
 			pop()
 			curEntries = 0
-			flushChunk()
+			flushChunk(false)
 			push()
 			curEntries = 1
-			slimSingleEntry(cur, maxSingle)
+			if slimSingleEntry(cur, maxSingle) {
+				flushChunk(true)
+			}
 			return
 		}
 		if curEntries > 1 {
 			pop()
 			curEntries--
-			flushChunk()
+			flushChunk(false)
 			push()
 			curEntries = 1
 		}
-		slimSingleEntry(cur, maxSingle)
+		if slimSingleEntry(cur, maxSingle) {
+			flushChunk(true)
+		}
 	}
 
 	for _, d := range base.UserDeltas {
@@ -623,7 +662,7 @@ func splitStatsReport(p *protocol.StatsReportPayload, maxSingle int, nextID func
 		)
 	}
 	if curEntries > 0 || cur.NICDelta.Rx != 0 || cur.NICDelta.Tx != 0 {
-		chunks = append(chunks, cur)
+		chunks = append(chunks, statsChunk{report: cur})
 	}
 	return chunks
 }
@@ -685,58 +724,192 @@ func (c *Client) effectiveMaxSingle() int {
 	return m
 }
 
-func (c *Client) admitChunksLocked(chunks []*protocol.StatsReportPayload) (accepted []*protocol.StatsReportPayload, rejectedIdx int) {
+func compactRawJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, trimmed); err != nil {
+		return append(json.RawMessage(nil), trimmed...)
+	}
+	return buf.Bytes()
+}
+
+func queuedItemByteSize(item QueuedStatsItem) int {
+	b, err := json.Marshal(item)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}
+
+func checkpointEncodedSize(items []QueuedStatsItem, staged *protocol.StatsReportPayload, extBase json.RawMessage) int {
+	if items == nil {
+		items = []QueuedStatsItem{}
+	}
+	var st *protocol.StatsReportPayload
+	if hasStatsContent(staged) {
+		st = staged
+	}
+	ck := TelemetryCheckpoint{
+		Version:          telemetryCheckpointVersion,
+		Items:            items,
+		StagedReport:     st,
+		ExternalBaseline: extBase,
+	}
+	data, err := json.Marshal(ck)
+	if err != nil {
+		return 0
+	}
+	return len(data)
+}
+
+func checkpointWrapperLen(hasStaged, hasExtBase bool) int {
+	// {"version":1,"items":[]} = 24 bytes.
+	n := 24
+	if hasStaged {
+		n += len(`,"staged_report":`)
+	}
+	if hasExtBase {
+		n += len(`,"external_baseline":`)
+	}
+	return n
+}
+
+func (c *Client) itemsJSONLenLocked() int {
+	if len(c.pendingItems) == 0 {
+		return 0
+	}
+	total := len(c.pendingItems) - 1 // commas
+	for _, it := range c.pendingItems {
+		total += queuedItemByteSize(it)
+	}
+	return total
+}
+
+func (c *Client) checkpointSizeWithLocked(itemsJSONLen int, staged *protocol.StatsReportPayload, extBase json.RawMessage) int {
+	hasStaged := hasStatsContent(staged)
+	stagedLen := 0
+	if hasStaged {
+		stagedLen = statsReportByteSize(staged)
+	}
+	hasExt := len(extBase) > 0
+	return checkpointWrapperLen(hasStaged, hasExt) + itemsJSONLen + stagedLen + len(extBase)
+}
+
+// CheckpointFull reports whether the unified telemetry checkpoint has reached its
+// configured count or serialized byte budget (with no space for an additional item).
+func (c *Client) CheckpointFull() bool {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	if len(c.pendingItems) >= c.maxPendingStats {
+		return true
+	}
+	return checkpointEncodedSize(c.pendingItems, c.stagedReport, c.externalBaseline) >= c.maxPendingStatsBytes
+}
+
+// CanCommitAll reports whether committing p together with extBase fits completely
+// within the unified checkpoint budget without returning a remainder.
+func (c *Client) CanCommitAll(p *protocol.StatsReportPayload, extBase json.RawMessage, hasExtBase bool) bool {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+
+	simItems := make([]QueuedStatsItem, len(c.pendingItems))
+	for i, it := range c.pendingItems {
+		simItems[i] = QueuedStatsItem{
+			Report:   cloneStatsPayload(it.Report),
+			EverSent: it.EverSent,
+			Frozen:   it.Frozen,
+		}
+	}
+	simBytes := c.pendingStatsBytes
+	simStaged := cloneStatsPayload(c.stagedReport)
+	simExt := c.externalBaseline
+	if hasExtBase {
+		simExt = compactRawJSON(extBase)
+	}
+	simItemsLen := c.itemsJSONLenLocked()
+	rem, _, _ := c.stageReportInto(
+		&simItems, &simBytes, &simItemsLen, &simStaged, simExt, p,
+	)
+	if rem != nil {
+		return false
+	}
+	return checkpointEncodedSize(simItems, simStaged, simExt) <= c.maxPendingStatsBytes
+}
+
+func (c *Client) admitChunksInto(
+	items *[]QueuedStatsItem,
+	pendingBytes *int,
+	itemsJSONLen *int,
+	staged *protocol.StatsReportPayload,
+	extBase json.RawMessage,
+	chunks []statsChunk,
+) (accepted []*protocol.StatsReportPayload, rejectedIdx int) {
 	effMaxSingle := c.effectiveMaxSingle()
 	multiChunk := len(chunks) > 1
 	rejectedIdx = len(chunks)
+	extCompact := compactRawJSON(extBase)
+	stagedLen := 0
+	hasStaged := hasStatsContent(staged)
+	if hasStaged {
+		stagedLen = statsReportByteSize(staged)
+	}
+	baseOverhead := checkpointWrapperLen(hasStaged, len(extCompact) > 0) + stagedLen + len(extCompact)
 
-	for i, chunk := range chunks {
+	for i, ch := range chunks {
+		chunk := ch.report
 		chunkSize := statsReportByteSize(chunk)
-		// Fast path: fits directly as a new queue item within strict count and byte budgets.
-		if len(c.pendingItems) < c.maxPendingStats && c.pendingStatsBytes+chunkSize <= c.maxPendingStatsBytes {
-			freeze := chunkSize >= effMaxSingle || (multiChunk && i < len(chunks)-1)
-			c.pendingItems = append(c.pendingItems, QueuedStatsItem{
-				Report: cloneStatsPayload(chunk),
-				Frozen: freeze,
-			})
-			c.pendingStatsBytes += chunkSize
+		freeze := ch.slimmed || chunkSize >= effMaxSingle || (multiChunk && i < len(chunks)-1)
+		newItem := QueuedStatsItem{
+			Report: cloneStatsPayload(chunk),
+			Frozen: freeze,
+		}
+		newItemLen := queuedItemByteSize(newItem)
+		comma := 0
+		if len(*items) > 0 {
+			comma = 1
+		}
+		// Fast path: fits directly as a new queue item within strict count and unified checkpoint byte budgets.
+		if len(*items) < c.maxPendingStats &&
+			*pendingBytes+chunkSize <= c.maxPendingStatsBytes &&
+			baseOverhead+*itemsJSONLen+comma+newItemLen <= c.maxPendingStatsBytes {
+			*items = append(*items, newItem)
+			*pendingBytes += chunkSize
+			*itemsJSONLen += comma + newItemLen
 			accepted = append(accepted, cloneStatsPayload(chunk))
 			continue
 		}
 
 		// Backpressure path: may merge ONLY into an unfrozen, never-sent tail while
-		// strictly staying inside both effectiveMaxSingle and MaxPendingStatsBytes.
-		if len(c.pendingItems) > 0 {
-			tailIdx := len(c.pendingItems) - 1
-			tail := &c.pendingItems[tailIdx]
+		// strictly staying inside both effectiveMaxSingle and unified MaxPendingStatsBytes.
+		if len(*items) > 0 {
+			tailIdx := len(*items) - 1
+			tail := &(*items)[tailIdx]
 			if !tail.Frozen && !tail.EverSent {
 				oldTailSize := statsReportByteSize(tail.Report)
+				oldTailItemLen := queuedItemByteSize(*tail)
 				candidate := cloneStatsPayload(tail.Report)
 				mergeStatsPayload(candidate, chunk)
 				newTailSize := statsReportByteSize(candidate)
-				newTotal := c.pendingStatsBytes - oldTailSize + newTailSize
-				if newTailSize <= effMaxSingle && newTotal <= c.maxPendingStatsBytes {
-					tail.Report = candidate
-					if newTailSize >= effMaxSingle {
-						tail.Frozen = true
-					}
-					c.pendingStatsBytes = newTotal
+				newTailFrozen := ch.slimmed || newTailSize >= effMaxSingle
+				newTailItem := QueuedStatsItem{
+					Report: candidate,
+					Frozen: newTailFrozen,
+				}
+				newTailItemLen := queuedItemByteSize(newTailItem)
+				newTotal := *pendingBytes - oldTailSize + newTailSize
+				newItemsLen := *itemsJSONLen - oldTailItemLen + newTailItemLen
+				if newTailSize <= effMaxSingle && newTotal <= c.maxPendingStatsBytes &&
+					baseOverhead+newItemsLen <= c.maxPendingStatsBytes {
+					*tail = newTailItem
+					*pendingBytes = newTotal
+					*itemsJSONLen = newItemsLen
 					accepted = append(accepted, cloneStatsPayload(chunk))
 					continue
 				}
 			}
-		}
-
-		// Empty-queue forward-progress invariant: never deadlock at pending=0 when a
-		// single minimal (already slimmed) entry exceeds a tiny MaxPendingStatsBytes budget.
-		if len(c.pendingItems) == 0 && c.maxPendingStats > 0 {
-			c.pendingItems = append(c.pendingItems, QueuedStatsItem{
-				Report: cloneStatsPayload(chunk),
-				Frozen: true,
-			})
-			c.pendingStatsBytes += chunkSize
-			accepted = append(accepted, cloneStatsPayload(chunk))
-			continue
 		}
 
 		rejectedIdx = i
@@ -745,17 +918,258 @@ func (c *Client) admitChunksLocked(chunks []*protocol.StatsReportPayload) (accep
 	return accepted, rejectedIdx
 }
 
+func (c *Client) admitChunksLocked(chunks []*protocol.StatsReportPayload) (accepted []*protocol.StatsReportPayload, rejectedIdx int) {
+	meta := make([]statsChunk, len(chunks))
+	for i, ch := range chunks {
+		meta[i] = statsChunk{report: ch}
+	}
+	itemsJSONLen := c.itemsJSONLenLocked()
+	return c.admitChunksInto(&c.pendingItems, &c.pendingStatsBytes, &itemsJSONLen, c.stagedReport, c.externalBaseline, meta)
+}
+
+func hasUserDeltaKey(rep *protocol.StatsReportPayload, email, tag string) bool {
+	if rep == nil {
+		return false
+	}
+	for _, d := range rep.UserDeltas {
+		if d.Email == email && d.InboundTag == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInboundDeltaKey(rep *protocol.StatsReportPayload, tag string) bool {
+	if rep == nil {
+		return false
+	}
+	for _, d := range rep.InboundDeltas {
+		if d.Tag == tag {
+			return true
+		}
+	}
+	return false
+}
+
+func hasForwardDeltaKey(rep *protocol.StatsReportPayload, s protocol.ForwardTrafficDelta) bool {
+	if rep == nil {
+		return false
+	}
+	for _, d := range rep.ForwardDeltas {
+		if d.RuleID == s.RuleID && d.Revision == s.Revision &&
+			d.ChainID == s.ChainID && d.HopIndex == s.HopIndex &&
+			d.UserPackageID == s.UserPackageID {
+			return true
+		}
+	}
+	return false
+}
+
+func appendRemainder(rem **protocol.StatsReportPayload, ws, we int64, fn func(*protocol.StatsReportPayload)) {
+	if *rem == nil {
+		*rem = &protocol.StatsReportPayload{WindowStart: ws, WindowEnd: we}
+	}
+	fn(*rem)
+}
+
+func (c *Client) tryStageNewEntryInto(
+	items *[]QueuedStatsItem,
+	pendingBytes *int,
+	itemsJSONLen *int,
+	staged **protocol.StatsReportPayload,
+	extCompact json.RawMessage,
+	entry *protocol.StatsReportPayload,
+) bool {
+	// 1. Try admitting directly into pendingItems within the unified checkpoint budget.
+	chunks := splitStatsReportMeta(entry, c.effectiveMaxSingle(), c.nextReportID)
+	if acc, rej := c.admitChunksInto(items, pendingBytes, itemsJSONLen, *staged, extCompact, chunks); rej == len(chunks) && len(acc) > 0 {
+		return true
+	}
+	// 2. Otherwise try staging into stagedReport ONLY if full checkpoint stays <= MaxPendingStatsBytes.
+	cand := cloneStatsPayload(*staged)
+	if cand == nil {
+		cand = &protocol.StatsReportPayload{WindowStart: entry.WindowStart, WindowEnd: entry.WindowEnd}
+	}
+	mergeStatsPayload(cand, entry)
+	cand.ReportID = ""
+	if c.checkpointSizeWithLocked(*itemsJSONLen, cand, extCompact) <= c.maxPendingStatsBytes {
+		*staged = cand
+		return true
+	}
+	// Slim oversized single-entry IP lists and retry staging if still over budget.
+	slimmedCand := cloneStatsPayload(entry)
+	slimmedCand.ReportID = ""
+	if slimSingleEntry(slimmedCand, c.maxPendingStatsBytes) {
+		cand2 := cloneStatsPayload(*staged)
+		if cand2 == nil {
+			cand2 = &protocol.StatsReportPayload{WindowStart: entry.WindowStart, WindowEnd: entry.WindowEnd}
+		}
+		mergeStatsPayload(cand2, slimmedCand)
+		cand2.ReportID = ""
+		if c.checkpointSizeWithLocked(*itemsJSONLen, cand2, extCompact) <= c.maxPendingStatsBytes {
+			*staged = cand2
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) stageReportInto(
+	items *[]QueuedStatsItem,
+	pendingBytes *int,
+	itemsJSONLen *int,
+	staged **protocol.StatsReportPayload,
+	extBase json.RawMessage,
+	p *protocol.StatsReportPayload,
+) (remaining *protocol.StatsReportPayload, acceptedCount int, mutated bool) {
+	if p == nil || !hasStatsContent(p) {
+		return nil, 0, false
+	}
+	extCompact := compactRawJSON(extBase)
+
+	// Separate entries whose keys already live in stagedReport (allowed to update in-place
+	// without growing key cardinality) from new keys subject to the strict unified budget.
+	var newOnly protocol.StatsReportPayload
+	newOnly.WindowStart = p.WindowStart
+	newOnly.WindowEnd = p.WindowEnd
+
+	for _, u := range p.UserDeltas {
+		if *staged != nil && hasUserDeltaKey(*staged, u.Email, u.InboundTag) {
+			mergeStatsPayload(*staged, &protocol.StatsReportPayload{
+				WindowStart: p.WindowStart, WindowEnd: p.WindowEnd,
+				UserDeltas: []protocol.UserTrafficDelta{u},
+			})
+			mutated = true
+			acceptedCount++
+			continue
+		}
+		newOnly.UserDeltas = append(newOnly.UserDeltas, u)
+	}
+	for _, ib := range p.InboundDeltas {
+		if *staged != nil && hasInboundDeltaKey(*staged, ib.Tag) {
+			mergeStatsPayload(*staged, &protocol.StatsReportPayload{
+				WindowStart: p.WindowStart, WindowEnd: p.WindowEnd,
+				InboundDeltas: []protocol.InboundTrafficDelta{ib},
+			})
+			mutated = true
+			acceptedCount++
+			continue
+		}
+		newOnly.InboundDeltas = append(newOnly.InboundDeltas, ib)
+	}
+	for _, fd := range p.ForwardDeltas {
+		if *staged != nil && hasForwardDeltaKey(*staged, fd) {
+			mergeStatsPayload(*staged, &protocol.StatsReportPayload{
+				WindowStart: p.WindowStart, WindowEnd: p.WindowEnd,
+				ForwardDeltas: []protocol.ForwardTrafficDelta{fd},
+			})
+			mutated = true
+			acceptedCount++
+			continue
+		}
+		newOnly.ForwardDeltas = append(newOnly.ForwardDeltas, fd)
+	}
+	if p.NICDelta.Rx != 0 || p.NICDelta.Tx != 0 {
+		if *staged != nil && ((*staged).NICDelta.Rx != 0 || (*staged).NICDelta.Tx != 0) {
+			mergeStatsPayload(*staged, &protocol.StatsReportPayload{
+				WindowStart: p.WindowStart, WindowEnd: p.WindowEnd,
+				NICDelta: p.NICDelta,
+			})
+			mutated = true
+			acceptedCount++
+		} else {
+			newOnly.NICDelta = p.NICDelta
+		}
+	}
+
+	if !hasStatsContent(&newOnly) {
+		return nil, acceptedCount, mutated
+	}
+
+	// Fast batch path: chunk newOnly up to effMaxSingle and admit into pendingItems.
+	chunks := splitStatsReportMeta(&newOnly, c.effectiveMaxSingle(), c.nextReportID)
+	acc, rej := c.admitChunksInto(items, pendingBytes, itemsJSONLen, *staged, extCompact, chunks)
+	if len(acc) > 0 {
+		acceptedCount += len(acc)
+		mutated = true
+	}
+	if rej == len(chunks) {
+		return nil, acceptedCount, mutated
+	}
+
+	// Per-entry fallback for the rejected tail so every byte that fits inside the
+	// unified budget is admitted and the rest is returned losslessly in remaining.
+	for _, ch := range chunks[rej:] {
+		r := ch.report
+		if r == nil {
+			continue
+		}
+		for _, u := range r.UserDeltas {
+			entry := &protocol.StatsReportPayload{WindowStart: r.WindowStart, WindowEnd: r.WindowEnd, UserDeltas: []protocol.UserTrafficDelta{u}}
+			if c.tryStageNewEntryInto(items, pendingBytes, itemsJSONLen, staged, extCompact, entry) {
+				acceptedCount++
+				mutated = true
+			} else {
+				appendRemainder(&remaining, r.WindowStart, r.WindowEnd, func(dst *protocol.StatsReportPayload) {
+					dst.UserDeltas = append(dst.UserDeltas, u)
+				})
+			}
+		}
+		for _, ib := range r.InboundDeltas {
+			entry := &protocol.StatsReportPayload{WindowStart: r.WindowStart, WindowEnd: r.WindowEnd, InboundDeltas: []protocol.InboundTrafficDelta{ib}}
+			if c.tryStageNewEntryInto(items, pendingBytes, itemsJSONLen, staged, extCompact, entry) {
+				acceptedCount++
+				mutated = true
+			} else {
+				appendRemainder(&remaining, r.WindowStart, r.WindowEnd, func(dst *protocol.StatsReportPayload) {
+					dst.InboundDeltas = append(dst.InboundDeltas, ib)
+				})
+			}
+		}
+		for _, fd := range r.ForwardDeltas {
+			entry := &protocol.StatsReportPayload{WindowStart: r.WindowStart, WindowEnd: r.WindowEnd, ForwardDeltas: []protocol.ForwardTrafficDelta{fd}}
+			if c.tryStageNewEntryInto(items, pendingBytes, itemsJSONLen, staged, extCompact, entry) {
+				acceptedCount++
+				mutated = true
+			} else {
+				appendRemainder(&remaining, r.WindowStart, r.WindowEnd, func(dst *protocol.StatsReportPayload) {
+					dst.ForwardDeltas = append(dst.ForwardDeltas, fd)
+				})
+			}
+		}
+		if r.NICDelta.Rx != 0 || r.NICDelta.Tx != 0 {
+			entry := &protocol.StatsReportPayload{WindowStart: r.WindowStart, WindowEnd: r.WindowEnd, NICDelta: r.NICDelta}
+			if c.tryStageNewEntryInto(items, pendingBytes, itemsJSONLen, staged, extCompact, entry) {
+				acceptedCount++
+				mutated = true
+			} else {
+				appendRemainder(&remaining, r.WindowStart, r.WindowEnd, func(dst *protocol.StatsReportPayload) {
+					dst.NICDelta.Rx += r.NICDelta.Rx
+					dst.NICDelta.Tx += r.NICDelta.Tx
+				})
+			}
+		}
+	}
+	return remaining, acceptedCount, mutated
+}
+
 func (c *Client) drainStagedLocked() (accepted []*protocol.StatsReportPayload, hasRemaining bool) {
+	return c.drainStagedWithExtBaseLocked(c.externalBaseline)
+}
+
+func (c *Client) drainStagedWithExtBaseLocked(extBase json.RawMessage) (accepted []*protocol.StatsReportPayload, hasRemaining bool) {
 	if c.stagedReport == nil || !hasStatsContent(c.stagedReport) {
 		c.stagedReport = nil
 		return nil, false
 	}
-	chunks := splitStatsReport(c.stagedReport, c.effectiveMaxSingle(), c.nextReportID)
-	accepted, rejectedIdx := c.admitChunksLocked(chunks)
+	extCompact := compactRawJSON(extBase)
+	itemsJSONLen := c.itemsJSONLenLocked()
+	chunks := splitStatsReportMeta(c.stagedReport, c.effectiveMaxSingle(), c.nextReportID)
+	accepted, rejectedIdx := c.admitChunksInto(&c.pendingItems, &c.pendingStatsBytes, &itemsJSONLen, nil, extCompact, chunks)
 	if rejectedIdx < len(chunks) {
 		rem := &protocol.StatsReportPayload{}
 		for _, ch := range chunks[rejectedIdx:] {
-			mergeStatsPayload(rem, ch)
+			mergeStatsPayload(rem, ch.report)
 		}
 		rem.ReportID = ""
 		c.stagedReport = rem
@@ -765,11 +1179,18 @@ func (c *Client) drainStagedLocked() (accepted []*protocol.StatsReportPayload, h
 	return accepted, false
 }
 
-// StageAndCommitStats merges new stats deltas in-place into the single O(active keys)
-// StagedReport slot, optionally updates ExternalBaseline, drains as many chunks as fit
-// into pendingItems (preserving empty-queue forward progress), and persists the unified
-// TelemetryCheckpoint atomically.
+// StageAndCommitStats merges new stats deltas within the unified TelemetryCheckpoint
+// byte budget (pendingItems + stagedReport + externalBaseline + JSON overhead),
+// optionally updates ExternalBaseline, and persists atomically.
 func (c *Client) StageAndCommitStats(p *protocol.StatsReportPayload, extBase json.RawMessage, hasExtBase bool) error {
+	_, err := c.StageAndCommitStatsWithRemainder(p, extBase, hasExtBase)
+	return err
+}
+
+// StageAndCommitStatsWithRemainder works like StageAndCommitStats and additionally
+// returns any new-key entries that could not fit inside the unified MaxPendingStatsBytes
+// budget so callers can losslessly restore them to source counters.
+func (c *Client) StageAndCommitStatsWithRemainder(p *protocol.StatsReportPayload, extBase json.RawMessage, hasExtBase bool) (remaining *protocol.StatsReportPayload, err error) {
 	c.statsMu.Lock()
 	now := c.nowFn().UTC()
 	expired := c.purgeExpiredStatsLocked(now)
@@ -780,22 +1201,27 @@ func (c *Client) StageAndCommitStats(p *protocol.StatsReportPayload, extBase jso
 	}
 
 	mutated := len(expired) > 0
-	if p != nil && hasStatsContent(p) {
-		if c.stagedReport == nil {
-			c.stagedReport = cloneStatsPayload(p)
-			c.stagedReport.ReportID = ""
-		} else {
-			mergeStatsPayload(c.stagedReport, p)
-		}
-		mutated = true
-	}
+	targetExt := c.externalBaseline
 	if hasExtBase {
-		c.externalBaseline = append(json.RawMessage(nil), extBase...)
+		targetExt = compactRawJSON(extBase)
+	}
+
+	if drained, _ := c.drainStagedWithExtBaseLocked(targetExt); len(drained) > 0 {
 		mutated = true
 	}
 
-	accepted, hasRemaining := c.drainStagedLocked()
-	if len(accepted) > 0 {
+	itemsJSONLen := c.itemsJSONLenLocked()
+	acceptedCount := 0
+	var stagedMutated bool
+	remaining, acceptedCount, stagedMutated = c.stageReportInto(
+		&c.pendingItems, &c.pendingStatsBytes, &itemsJSONLen, &c.stagedReport, targetExt, p,
+	)
+	if stagedMutated {
+		mutated = true
+	}
+
+	if hasExtBase && (remaining == nil || c.checkpointSizeWithLocked(itemsJSONLen, c.stagedReport, targetExt) <= c.maxPendingStatsBytes) {
+		c.externalBaseline = append(json.RawMessage(nil), targetExt...)
 		mutated = true
 	}
 
@@ -808,6 +1234,7 @@ func (c *Client) StageAndCommitStats(p *protocol.StatsReportPayload, extBase jso
 	}
 	pendingCount := len(c.pendingItems)
 	pendingBytes := c.pendingStatsBytes
+	hasRemaining := remaining != nil
 	c.statsMu.Unlock()
 
 	for _, expErr := range expired {
@@ -820,12 +1247,12 @@ func (c *Client) StageAndCommitStats(p *protocol.StatsReportPayload, extBase jso
 	}
 	if saveErr != nil {
 		c.reportErr(fmt.Errorf("persist stats checkpoint: %w", saveErr))
-		return saveErr
+		return remaining, saveErr
 	}
-	if len(accepted) > 0 {
+	if acceptedCount > 0 {
 		c.signalWSFlush()
 	}
-	return bpErr
+	return remaining, bpErr
 }
 
 // CommitStatsCheckpoint atomically commits accepted report chunks (strictly obeying
@@ -852,16 +1279,21 @@ func (c *Client) CommitStatsCheckpoint(
 		retryErr = c.saveStatsQueueLocked()
 	}
 
-	var chunks []*protocol.StatsReportPayload
+	var chunks []statsChunk
 	if p != nil {
-		chunks = splitStatsReport(p, c.effectiveMaxSingle(), c.nextReportID)
+		chunks = splitStatsReportMeta(p, c.effectiveMaxSingle(), c.nextReportID)
 	}
 
-	accepted, rejectedIdx := c.admitChunksLocked(chunks)
+	itemsJSONLen := c.itemsJSONLenLocked()
+	accepted, rejectedIdx := c.admitChunksInto(&c.pendingItems, &c.pendingStatsBytes, &itemsJSONLen, c.stagedReport, c.externalBaseline, chunks)
 	mutated := len(expired) > 0 || len(accepted) > 0
 
 	if rejectedIdx < len(chunks) {
-		remaining = combineStatsReports(chunks[rejectedIdx:])
+		tailReports := make([]*protocol.StatsReportPayload, 0, len(chunks)-rejectedIdx)
+		for _, ch := range chunks[rejectedIdx:] {
+			tailReports = append(tailReports, ch.report)
+		}
+		remaining = combineStatsReports(tailReports)
 	}
 
 	if buildBaseline != nil {
@@ -1999,6 +2431,9 @@ func (c *Client) pullOnce(ctx context.Context) error {
 	ver := c.ConfigVersion()
 	q := url.Values{}
 	q.Set("version", strconv.FormatInt(ver, 10))
+	if c.cfg.RateLimitVersionFn != nil {
+		q.Set("ratelimit_version", strconv.FormatInt(c.cfg.RateLimitVersionFn(), 10))
+	}
 	if av := strings.TrimSpace(c.cfg.Version); av != "" {
 		q.Set("agent_version", av)
 	}

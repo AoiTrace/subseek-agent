@@ -11,15 +11,16 @@ import (
 // Manager orchestrates automatic detection and fallback:
 // nftables -> iptables -> userspace relay.
 type Manager struct {
-	mu            sync.Mutex
-	runtimeCtx    context.Context
-	runtimeCancel context.CancelFunc
-	preferred     string
-	active        Engine
-	LookPath      func(string) (string, error)
-	NFT           *NFTablesEngine
-	IPT           *IPTablesEngine
-	Relay         *RelayEngine
+	mu              sync.Mutex
+	runtimeCtx      context.Context
+	runtimeCancel   context.CancelFunc
+	preferred       string
+	active          Engine
+	carryOverDeltas []protocol.ForwardTrafficDelta
+	LookPath        func(string) (string, error)
+	NFT             *NFTablesEngine
+	IPT             *IPTablesEngine
+	Relay           *RelayEngine
 }
 
 // NewManager constructs a forwarding Manager with preferred engine ("auto" by default).
@@ -83,6 +84,26 @@ func (m *Manager) ActiveEngine() string {
 	return m.active.Kind()
 }
 
+func (m *Manager) ensureRuntimeCtxLocked() context.Context {
+	if m.runtimeCtx == nil {
+		m.runtimeCtx, m.runtimeCancel = context.WithCancel(context.Background())
+	}
+	return m.runtimeCtx
+}
+
+func (m *Manager) drainActiveLocked(eng Engine) error {
+	if eng == nil {
+		return nil
+	}
+	if eng == m.Relay && m.Relay != nil {
+		if drained := m.Relay.DrainAndClose(); len(drained) > 0 {
+			m.carryOverDeltas = mergeForwardDeltas(m.carryOverDeltas, drained)
+		}
+		return nil
+	}
+	return eng.Close()
+}
+
 // Sync tries candidate engines in priority order and falls back gracefully on failure.
 // Active forwarding rules use the Manager's internal runtime lifecycle context rather
 // than the transient command ctx so control-plane reconnects never drop data-plane traffic.
@@ -90,14 +111,15 @@ func (m *Manager) Sync(_ context.Context, req protocol.ForwardSyncPayload) proto
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	runtimeCtx := m.ensureRuntimeCtxLocked()
 	var lastErr error
 	for _, eng := range m.candidates(req.EffectiveEngine()) {
-		if err := eng.Sync(m.runtimeCtx, req.Rules); err != nil {
+		if err := eng.Sync(runtimeCtx, req.Rules); err != nil {
 			lastErr = err
 			continue
 		}
 		if m.active != nil && m.active != eng {
-			_ = m.active.Close()
+			_ = m.drainActiveLocked(m.active)
 		}
 		m.active = eng
 		stats := eng.Status()
@@ -145,31 +167,68 @@ func (m *Manager) Status() protocol.ForwardStatusPayload {
 	}
 }
 
-// DeltaAndReset returns incremental per-rule traffic deltas and client IPs from the active relay engine.
+// DeltaAndReset atomically drains any carried-over deltas (from engine switches or
+// disable/close) merged with live incremental deltas from the active relay engine.
 func (m *Manager) DeltaAndReset() []protocol.ForwardTrafficDelta {
 	m.mu.Lock()
-	eng := m.active
-	m.mu.Unlock()
-	if eng == m.Relay && m.Relay != nil {
-		return m.Relay.DeltaAndReset()
+	defer m.mu.Unlock()
+	out := m.carryOverDeltas
+	m.carryOverDeltas = nil
+	if m.active == m.Relay && m.Relay != nil {
+		if live := m.Relay.DeltaAndReset(); len(live) > 0 {
+			out = mergeForwardDeltas(out, live)
+		}
 	}
-	return nil
+	return out
 }
 
-// Close tears down the active engine and cancels the Manager's runtime lifecycle context.
+// RestoreDeltas losslessly merges unaccepted traffic deltas back into the Manager's
+// carry-over buffer (e.g. under checkpoint backpressure) without reviving stale conn counts.
+func (m *Manager) RestoreDeltas(deltas []protocol.ForwardTrafficDelta) {
+	if len(deltas) == 0 {
+		return
+	}
+	cleaned := make([]protocol.ForwardTrafficDelta, 0, len(deltas))
+	for _, d := range deltas {
+		if d.UpBytes == 0 && d.DownBytes == 0 && len(d.ClientIPs) == 0 {
+			continue
+		}
+		d.ActiveConns = 0
+		cleaned = append(cleaned, d)
+	}
+	if len(cleaned) == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.carryOverDeltas = mergeForwardDeltas(m.carryOverDeltas, cleaned)
+	m.mu.Unlock()
+}
+
+// Disable shuts down the active forwarding engine (draining any pending relay bytes
+// into carryOverDeltas) and clears active state while keeping the Manager reusable for
+// subsequent Sync calls after role re-promotion.
+func (m *Manager) Disable() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	eng := m.active
+	m.active = nil
+	return m.drainActiveLocked(eng)
+}
+
+// Close tears down the active engine (draining relay bytes into carryOverDeltas) and
+// cancels the Manager's runtime lifecycle context.
 func (m *Manager) Close() error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	eng := m.active
 	cancel := m.runtimeCancel
 	m.active = nil
-	m.mu.Unlock()
+	m.runtimeCtx = nil
+	m.runtimeCancel = nil
 	if cancel != nil {
 		cancel()
 	}
-	if eng != nil {
-		return eng.Close()
-	}
-	return nil
+	return m.drainActiveLocked(eng)
 }
 
 func aggregateRuleBytes(stats []protocol.ForwardRuleStatus) map[string]int64 {

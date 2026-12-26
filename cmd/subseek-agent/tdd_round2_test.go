@@ -90,9 +90,9 @@ func TestCA1S01BackpressureSingleStagedReportNoSliceBloat(t *testing.T) {
 		Mode:                 "ws",
 		MasterURL:            "http://127.0.0.1:1",
 		StatsQueuePath:       qPath,
-		MaxPendingStats:      10,
-		MaxPendingStatsBytes: 512,
-		MaxSingleReportBytes: 512,
+		MaxPendingStats:      1,
+		MaxPendingStatsBytes: 768,
+		MaxSingleReportBytes: 768,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -179,6 +179,9 @@ func TestCA1S01BackpressureSingleStagedReportNoSliceBloat(t *testing.T) {
 	raw, err := os.ReadFile(qPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(raw) > 768 {
+		t.Fatalf("R4-02 FAILED: checkpoint size=%d exceeded unified budget 768", len(raw))
 	}
 	var ck control.TelemetryCheckpoint
 	if err := json.Unmarshal(raw, &ck); err != nil {
@@ -269,6 +272,9 @@ func TestCA1C06BeforeRuntimeStopDrainsTrafficUnderBackpressure(t *testing.T) {
 	raw, err := os.ReadFile(qPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(raw) > 4096 {
+		t.Fatalf("R4-02 FAILED: checkpoint size=%d exceeded unified budget 4096", len(raw))
 	}
 	var ck control.TelemetryCheckpoint
 	if err := json.Unmarshal(raw, &ck); err != nil {

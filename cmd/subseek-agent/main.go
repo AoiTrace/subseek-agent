@@ -32,10 +32,21 @@ import (
 // Version is injected at build time via -ldflags "-X main.Version=...".
 var Version = "0.1.0"
 
+type uncommittedExtSample struct {
+	epoch    string
+	users    []protocol.UserTrafficDelta
+	inbounds []protocol.InboundTrafficDelta
+}
+
 type agentRuntime struct {
 	mu          sync.Mutex
 	sampleMu    sync.Mutex
 	windowStart time.Time
+
+	pendingInboundDeltas  []protocol.InboundTrafficDelta
+	pendingDrainedUsers   []protocol.UserTrafficDelta
+	pendingNICDelta       protocol.NICDelta
+	pendingUncommittedExt uncommittedExtSample
 
 	cfg         *config.Config
 	registry    *limiter.Registry
@@ -107,7 +118,7 @@ func newAgentRuntime(cfg *config.Config) *agentRuntime {
 
 func (a *agentRuntime) drainBeforeRuntimeStop() {
 	if a.client != nil {
-		_ = a.collectAndEnqueueStatsWithClient(a.client)
+		_ = a.collectAndEnqueueStatsMode(a.client, true)
 	}
 }
 
@@ -139,9 +150,15 @@ func (a *agentRuntime) applyDynamicAck(ctx context.Context, info control.Registe
 		a.cfg.Role = info.Role
 	}
 	effectiveRole := a.cfg.Role
-	disableXray := info.XrayMode == xray.ModeDisabled || (info.Role != "" && !protocol.AllowsXray(info.Role))
+	disableXray := info.XrayMode == xray.ModeDisabled || !protocol.AllowsXray(effectiveRole)
+	disableForward := !protocol.AllowsForward(effectiveRole)
+	targetXrayMode := ""
 	if disableXray {
+		targetXrayMode = xray.ModeDisabled
 		a.cfg.XrayMode = xray.ModeDisabled
+	} else if info.XrayMode == xray.ModeEmbedded || info.XrayMode == xray.ModeExternal {
+		targetXrayMode = info.XrayMode
+		a.cfg.XrayMode = info.XrayMode
 	}
 	a.mu.Unlock()
 
@@ -149,26 +166,26 @@ func (a *agentRuntime) applyDynamicAck(ctx context.Context, info control.Registe
 		a.opsExec.SetRole(info.Role)
 	}
 
-	if disableXray {
-		if err := a.xrayCtrl.Disable(ctx); err != nil {
-			log.Printf("subseek-agent: disable xray failed: %v", err)
+	if disableForward {
+		fwdHadActive := a.fwdMgr.ActiveEngine() != ""
+		if err := a.fwdMgr.Disable(); err != nil {
+			log.Printf("subseek-agent: disable forward failed: %v", err)
 		}
-		if a.client != nil {
-			a.client.SetConfigVersion(0)
+		if err := a.tunnelMgr.Disable(); err != nil {
+			log.Printf("subseek-agent: disable tunnel failed: %v", err)
 		}
-		return
+		if fwdHadActive && a.client != nil {
+			_ = a.collectAndEnqueueStatsWithClient(a.client)
+		}
 	}
 
-	if (info.XrayMode == xray.ModeEmbedded || info.XrayMode == xray.ModeExternal) &&
-		protocol.AllowsXray(effectiveRole) &&
-		a.xrayCtrl.Mode() == xray.ModeDisabled {
-		if a.xrayCtrl.EnsureActiveMode(info.XrayMode) {
-			a.mu.Lock()
-			a.cfg.XrayMode = info.XrayMode
-			a.mu.Unlock()
-			if a.client != nil {
-				a.client.SetConfigVersion(0)
-			}
+	if targetXrayMode != "" {
+		changed, err := a.xrayCtrl.ConvergeMode(ctx, targetXrayMode)
+		if err != nil {
+			log.Printf("subseek-agent: converge xray mode %s failed: %v", targetXrayMode, err)
+		}
+		if (changed || disableXray) && a.client != nil {
+			a.client.SetConfigVersion(0)
 		}
 	}
 }
@@ -196,7 +213,11 @@ func (a *agentRuntime) handleCommand(ctx context.Context, env protocol.Envelope)
 		if err != nil {
 			return reply(protocol.TypeXrayModeSwitchResult, protocol.XrayModeSwitchResultPayload{OK: false, Error: err.Error()})
 		}
-		return reply(protocol.TypeXrayModeSwitchResult, a.xrayCtrl.SwitchMode(ctx, req))
+		res := a.xrayCtrl.SwitchMode(ctx, req)
+		if res.OK && res.NeedFullSync && a.client != nil {
+			a.client.SetConfigVersion(0)
+		}
+		return reply(protocol.TypeXrayModeSwitchResult, res)
 
 	case protocol.TypeXrayConfigSync:
 		if err := config.CheckRoleGuard(a.role(), env.Type); err != nil {
@@ -374,12 +395,24 @@ func (a *agentRuntime) capabilities() []string {
 }
 
 type sampledStats struct {
-	report      *protocol.StatsReportPayload
-	embReadOK   bool
-	embNextBase xray.CounterBaseline
-	extReadOK   bool
-	extNextBase xray.CounterBaseline
-	extChanged  bool
+	report *protocol.StatsReportPayload
+
+	winStart     int64
+	winEnd       int64
+	rawRegUsers  []protocol.UserTrafficDelta
+	rawForward   []protocol.ForwardTrafficDelta
+	rawNIC       protocol.NICDelta
+	xrayUsers    map[string][2]int64
+	xrayOnline   map[string][]string
+	xrayInbounds []protocol.InboundTrafficDelta
+
+	embReadOK           bool
+	embNextBase         xray.CounterBaseline
+	extReadOK           bool
+	extNextBase         xray.CounterBaseline
+	extVerifiedEpoch    string
+	extChanged          bool
+	extPersistedChanged bool
 }
 
 func (a *agentRuntime) seedExternalBaselineFromClient(cli *control.Client) {
@@ -401,19 +434,128 @@ func (a *agentRuntime) seedExternalBaselineFromClient(cli *control.Client) {
 	}
 }
 
+func mergeInboundTrafficDeltas(dst, src []protocol.InboundTrafficDelta) []protocol.InboundTrafficDelta {
+	if len(src) == 0 {
+		return dst
+	}
+	idx := make(map[string]int, len(dst))
+	for i, d := range dst {
+		idx[d.Tag] = i
+	}
+	for _, s := range src {
+		if s.UpBytes == 0 && s.DownBytes == 0 {
+			continue
+		}
+		if i, ok := idx[s.Tag]; ok {
+			dst[i].UpBytes += s.UpBytes
+			dst[i].DownBytes += s.DownBytes
+			continue
+		}
+		idx[s.Tag] = len(dst)
+		dst = append(dst, s)
+	}
+	sort.Slice(dst, func(i, j int) bool {
+		return dst[i].Tag < dst[j].Tag
+	})
+	return dst
+}
+
+func mergeAdditiveUserDeltas(dst, src []protocol.UserTrafficDelta) []protocol.UserTrafficDelta {
+	if len(src) == 0 {
+		return dst
+	}
+	out := make([]protocol.UserTrafficDelta, 0, len(dst)+len(src))
+	idx := make(map[userInboundKey]int, len(dst)+len(src))
+	add := func(d protocol.UserTrafficDelta, preferIncomingMeta bool) {
+		tag, baseEmail := limiter.SplitCompositeEmail(d.Email)
+		if d.InboundTag != "" {
+			tag = d.InboundTag
+		}
+		if baseEmail == "" {
+			return
+		}
+		if d.UpBytes == 0 && d.DownBytes == 0 && d.PeakUpBPS == 0 && d.PeakDownBPS == 0 &&
+			d.ActiveConns == 0 && len(d.OnlineIPs) == 0 && len(d.OnlineIPDetails) == 0 {
+			return
+		}
+		d.Email = baseEmail
+		d.InboundTag = tag
+		key := userInboundKey{email: baseEmail, inboundTag: tag}
+		if i, ok := idx[key]; ok {
+			out[i].UpBytes += d.UpBytes
+			out[i].DownBytes += d.DownBytes
+			if d.PeakUpBPS > out[i].PeakUpBPS {
+				out[i].PeakUpBPS = d.PeakUpBPS
+			}
+			if d.PeakDownBPS > out[i].PeakDownBPS {
+				out[i].PeakDownBPS = d.PeakDownBPS
+			}
+			if preferIncomingMeta {
+				out[i].ActiveConns = d.ActiveConns
+				if len(d.OnlineIPs) > 0 {
+					out[i].OnlineIPs = mergeUniqueStrings(out[i].OnlineIPs, d.OnlineIPs)
+				}
+				if len(d.OnlineIPDetails) > 0 {
+					out[i].OnlineIPDetails = append([]protocol.OnlineIPInfo(nil), d.OnlineIPDetails...)
+				}
+			} else {
+				if d.ActiveConns > out[i].ActiveConns {
+					out[i].ActiveConns = d.ActiveConns
+				}
+				out[i].OnlineIPs = mergeUniqueStrings(out[i].OnlineIPs, d.OnlineIPs)
+				if len(out[i].OnlineIPDetails) == 0 && len(d.OnlineIPDetails) > 0 {
+					out[i].OnlineIPDetails = append([]protocol.OnlineIPInfo(nil), d.OnlineIPDetails...)
+				}
+			}
+			return
+		}
+		if len(d.OnlineIPs) > 0 {
+			d.OnlineIPs = append([]string(nil), d.OnlineIPs...)
+		}
+		if len(d.OnlineIPDetails) > 0 {
+			d.OnlineIPDetails = append([]protocol.OnlineIPInfo(nil), d.OnlineIPDetails...)
+		}
+		idx[key] = len(out)
+		out = append(out, d)
+	}
+	for _, d := range dst {
+		add(d, false)
+	}
+	for _, d := range src {
+		add(d, true)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Email != out[j].Email {
+			return out[i].Email < out[j].Email
+		}
+		return out[i].InboundTag < out[j].InboundTag
+	})
+	return out
+}
+
 func (a *agentRuntime) sampleStats() sampledStats {
+	return a.sampleStatsWithOptions(true)
+}
+
+func (a *agentRuntime) sampleStatsWithOptions(sampleDeferrable bool) sampledStats {
 	now := time.Now().UTC()
 	a.mu.Lock()
 	winStart := a.windowStart.Unix()
 	a.windowStart = now
 	a.mu.Unlock()
 
-	userDeltas := a.registry.SnapshotAndReset(now)
-	var inboundDeltas []protocol.InboundTrafficDelta
+	var rawRegUsers []protocol.UserTrafficDelta
+	if sampleDeferrable || a.xrayCtrl.Mode() != xray.ModeEmbedded || !a.xrayCtrl.Embedded().IsRunning() {
+		rawRegUsers = a.registry.SnapshotAndReset(now)
+	}
+	rawForward := a.fwdMgr.DeltaAndReset()
+	var xrayUsers map[string][2]int64
+	var xrayOnline map[string][]string
+	var xrayInbounds []protocol.InboundTrafficDelta
 
 	var ss sampledStats
 
-	if a.xrayCtrl.Mode() == xray.ModeEmbedded && a.xrayCtrl.Embedded().IsRunning() {
+	if sampleDeferrable && a.xrayCtrl.Mode() == xray.ModeEmbedded && a.xrayCtrl.Embedded().IsRunning() {
 		emb := a.xrayCtrl.Embedded()
 		// Non-destructive read paired with in-memory generation-tracked baseline.
 		traffic, inbTraffic, online := emb.ReadAllStats(false)
@@ -421,32 +563,32 @@ func (a *agentRuntime) sampleStats() sampledStats {
 		uDelta, iDelta, _, nb := a.embBaseline.ComputeDeltasWithEpoch(traffic, inbTraffic, nil, curEpoch)
 		ss.embReadOK = true
 		ss.embNextBase = nb
+		xrayUsers = uDelta
+		xrayOnline = online
 
-		if len(uDelta) > 0 || len(online) > 0 {
-			userDeltas = mergeStatsUserDeltas(userDeltas, uDelta, online)
-		}
 		if len(iDelta) > 0 {
-			inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(iDelta))
+			xrayInbounds = make([]protocol.InboundTrafficDelta, 0, len(iDelta))
 			for tag, td := range iDelta {
-				inboundDeltas = append(inboundDeltas, protocol.InboundTrafficDelta{
+				xrayInbounds = append(xrayInbounds, protocol.InboundTrafficDelta{
 					Tag:       tag,
 					UpBytes:   td[0],
 					DownBytes: td[1],
 				})
 			}
-			sort.Slice(inboundDeltas, func(i, j int) bool {
-				return inboundDeltas[i].Tag < inboundDeltas[j].Tag
+			sort.Slice(xrayInbounds, func(i, j int) bool {
+				return xrayInbounds[i].Tag < xrayInbounds[j].Tag
 			})
 		}
-	} else if a.xrayCtrl.Mode() == xray.ModeExternal && a.xrayCtrl.External() != nil {
+	} else if sampleDeferrable && a.xrayCtrl.Mode() == xray.ModeExternal && a.xrayCtrl.External() != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		ext := a.xrayCtrl.External()
-		// Strictly non-destructive reads (reset=false) paired with unified checkpoint monotonic baselines + InstanceEpoch.
-		curEpoch := ext.QueryInstanceEpoch(ctx)
+		// Bracketed epoch check + strictly non-destructive reads (reset=false).
+		epochBefore := ext.QueryInstanceEpoch(ctx)
 		userTotals, uerr := ext.QueryUserStats(ctx, false)
 		inbTotals, ierr := ext.QueryInboundStats(ctx, false)
 		outTotals, outErr := ext.QueryOutboundStats(ctx, false)
 		online, oerr := ext.QueryOnlineIPs(ctx)
+		epochAfter := ext.QueryInstanceEpoch(ctx)
 		cancel()
 
 		if oerr != nil {
@@ -462,44 +604,75 @@ func (a *agentRuntime) sampleStats() sampledStats {
 			log.Printf("subseek-agent: external QueryOutboundStats failed: %v", outErr)
 		}
 
-		if uerr == nil && ierr == nil && outErr == nil {
-			uDelta, iDelta, _, nb := a.extBaseline.ComputeDeltasWithEpoch(userTotals, inbTotals, outTotals, curEpoch)
-			ss.extReadOK = true
-			ss.extNextBase = nb
-			ss.extChanged = a.extBaseline.Changed(nb)
-
-			if len(uDelta) > 0 || len(online) > 0 {
-				userDeltas = mergeStatsUserDeltas(userDeltas, uDelta, online)
+		if epochBefore != "" && epochAfter != "" && epochBefore != epochAfter {
+			log.Printf("subseek-agent: external xray instance epoch changed mid-sample (%s -> %s); skipping dirty read", epochBefore, epochAfter)
+		} else {
+			verifiedEpoch := ""
+			if epochBefore != "" && epochBefore == epochAfter {
+				verifiedEpoch = epochBefore
 			}
-			if len(iDelta) > 0 {
-				inboundDeltas = make([]protocol.InboundTrafficDelta, 0, len(iDelta))
-				for tag, td := range iDelta {
-					inboundDeltas = append(inboundDeltas, protocol.InboundTrafficDelta{
-						Tag:       tag,
-						UpBytes:   td[0],
-						DownBytes: td[1],
+			if uerr == nil && ierr == nil && outErr == nil {
+				uDelta, iDelta, _, nb := a.extBaseline.ComputeDeltasWithEpoch(userTotals, inbTotals, outTotals, verifiedEpoch)
+				ss.extReadOK = true
+				ss.extNextBase = nb
+				ss.extVerifiedEpoch = verifiedEpoch
+				ss.extChanged = a.extBaseline.Changed(nb)
+				ss.extPersistedChanged = a.extBaseline.PersistedChanged(nb)
+				xrayUsers = uDelta
+				xrayOnline = online
+
+				if len(iDelta) > 0 {
+					xrayInbounds = make([]protocol.InboundTrafficDelta, 0, len(iDelta))
+					for tag, td := range iDelta {
+						xrayInbounds = append(xrayInbounds, protocol.InboundTrafficDelta{
+							Tag:       tag,
+							UpBytes:   td[0],
+							DownBytes: td[1],
+						})
+					}
+					sort.Slice(xrayInbounds, func(i, j int) bool {
+						return xrayInbounds[i].Tag < xrayInbounds[j].Tag
 					})
 				}
-				sort.Slice(inboundDeltas, func(i, j int) bool {
-					return inboundDeltas[i].Tag < inboundDeltas[j].Tag
-				})
+			} else if len(online) > 0 {
+				xrayOnline = online
 			}
-		} else if len(online) > 0 {
-			userDeltas = mergeStatsUserDeltas(userDeltas, nil, online)
 		}
 	}
 
-	metrics := a.collector.Collect()
+	var nic protocol.NICDelta
+	if sampleDeferrable {
+		metrics := a.collector.Collect()
+		nic = protocol.NICDelta{
+			Rx: metrics.NICDeltaRx,
+			Tx: metrics.NICDeltaTx,
+		}
+	}
+
+	var userDeltas []protocol.UserTrafficDelta
+	if len(rawRegUsers) > 0 || len(xrayUsers) > 0 || len(xrayOnline) > 0 {
+		userDeltas = mergeStatsUserDeltas(rawRegUsers, xrayUsers, xrayOnline)
+	}
+	var inboundDeltas []protocol.InboundTrafficDelta
+	if len(xrayInbounds) > 0 {
+		inboundDeltas = append([]protocol.InboundTrafficDelta(nil), xrayInbounds...)
+	}
+
+	ss.winStart = winStart
+	ss.winEnd = now.Unix()
+	ss.rawRegUsers = rawRegUsers
+	ss.rawForward = rawForward
+	ss.rawNIC = nic
+	ss.xrayUsers = xrayUsers
+	ss.xrayOnline = xrayOnline
+	ss.xrayInbounds = xrayInbounds
 	ss.report = &protocol.StatsReportPayload{
 		WindowStart:   winStart,
 		WindowEnd:     now.Unix(),
 		UserDeltas:    userDeltas,
 		InboundDeltas: inboundDeltas,
-		ForwardDeltas: a.fwdMgr.DeltaAndReset(),
-		NICDelta: protocol.NICDelta{
-			Rx: metrics.NICDeltaRx,
-			Tx: metrics.NICDeltaTx,
-		},
+		ForwardDeltas: rawForward,
+		NICDelta:      nic,
 	}
 	return ss
 }
@@ -526,10 +699,34 @@ func hasStatsContent(p *protocol.StatsReportPayload) bool {
 		p.NICDelta.Tx != 0
 }
 
-// collectAndEnqueueStatsWithClient always samples deltas under sampleMu, merges them
-// in-place into the single O(active keys) TelemetryCheckpoint.StagedReport slot,
-// advances baselines atomically with StagedReport, and drains into pendingItems as budget permits.
+func (a *agentRuntime) restoreRemainderLocked(rem *protocol.StatsReportPayload) {
+	if rem == nil {
+		return
+	}
+	if len(rem.UserDeltas) > 0 {
+		// Unaccepted remainders from a committed/drained window are cross-generation
+		// and must merge additively rather than going back into registry's max-merge pool.
+		a.pendingDrainedUsers = mergeAdditiveUserDeltas(a.pendingDrainedUsers, rem.UserDeltas)
+	}
+	if len(rem.ForwardDeltas) > 0 {
+		a.fwdMgr.RestoreDeltas(rem.ForwardDeltas)
+	}
+	if len(rem.InboundDeltas) > 0 {
+		a.pendingInboundDeltas = mergeInboundTrafficDeltas(a.pendingInboundDeltas, rem.InboundDeltas)
+	}
+	a.pendingNICDelta.Rx += rem.NICDelta.Rx
+	a.pendingNICDelta.Tx += rem.NICDelta.Tx
+}
+
+// collectAndEnqueueStatsWithClient samples deltas under sampleMu, commits them
+// within the unified TelemetryCheckpoint byte budget, pauses non-destructive
+// sources when the checkpoint is full, and losslessly restores any unaccepted
+// entries back to their in-memory source buffers.
 func (a *agentRuntime) collectAndEnqueueStatsWithClient(cli *control.Client) error {
+	return a.collectAndEnqueueStatsMode(cli, false)
+}
+
+func (a *agentRuntime) collectAndEnqueueStatsMode(cli *control.Client, drainSources bool) error {
 	if cli == nil {
 		return nil
 	}
@@ -538,26 +735,140 @@ func (a *agentRuntime) collectAndEnqueueStatsWithClient(cli *control.Client) err
 
 	a.seedExternalBaselineFromClient(cli)
 
-	ss := a.sampleStats()
-	var reportToCommit *protocol.StatsReportPayload
-	if ss.report != nil && hasStatsContent(ss.report) {
-		reportToCommit = ss.report
+	sampleDeferrable := drainSources || !cli.CheckpointFull()
+	ss := a.sampleStatsWithOptions(sampleDeferrable)
+
+	// Promote any cached uncommitted external delta into the additive pending pools
+	// when leaving external mode, observing a new external epoch, or force-draining
+	// while external stats are unreadable.
+	if a.pendingUncommittedExt.epoch != "" && (a.xrayCtrl.Mode() != xray.ModeExternal ||
+		(ss.extReadOK && ss.extVerifiedEpoch != "" && ss.extVerifiedEpoch != a.pendingUncommittedExt.epoch) ||
+		(drainSources && !ss.extReadOK)) {
+		if len(a.pendingUncommittedExt.users) > 0 {
+			a.pendingDrainedUsers = mergeAdditiveUserDeltas(a.pendingDrainedUsers, a.pendingUncommittedExt.users)
+		}
+		if len(a.pendingUncommittedExt.inbounds) > 0 {
+			a.pendingInboundDeltas = mergeInboundTrafficDeltas(a.pendingInboundDeltas, a.pendingUncommittedExt.inbounds)
+		}
+		a.pendingUncommittedExt = uncommittedExtSample{}
 	}
+
+	prevPendingInbound := a.pendingInboundDeltas
+	prevPendingNIC := a.pendingNICDelta
+	prevPendingDrainedUsers := a.pendingDrainedUsers
+
+	var windowUsers []protocol.UserTrafficDelta
+	if ss.report != nil {
+		windowUsers = ss.report.UserDeltas
+	}
+	mergedUsers := mergeAdditiveUserDeltas(prevPendingDrainedUsers, windowUsers)
+
+	var mergedInbounds []protocol.InboundTrafficDelta
+	if len(prevPendingInbound) > 0 {
+		mergedInbounds = append([]protocol.InboundTrafficDelta(nil), prevPendingInbound...)
+	}
+	if len(ss.xrayInbounds) > 0 {
+		mergedInbounds = mergeInboundTrafficDeltas(mergedInbounds, ss.xrayInbounds)
+	}
+
+	mergedNIC := protocol.NICDelta{
+		Rx: prevPendingNIC.Rx + ss.rawNIC.Rx,
+		Tx: prevPendingNIC.Tx + ss.rawNIC.Tx,
+	}
+
+	var reportToCommit *protocol.StatsReportPayload
+	if ss.report != nil {
+		candidate := &protocol.StatsReportPayload{
+			WindowStart:   ss.winStart,
+			WindowEnd:     ss.winEnd,
+			UserDeltas:    mergedUsers,
+			InboundDeltas: mergedInbounds,
+			ForwardDeltas: ss.rawForward,
+			NICDelta:      mergedNIC,
+		}
+		if hasStatsContent(candidate) {
+			reportToCommit = candidate
+		}
+	}
+
 	var rawBase json.RawMessage
 	hasBase := false
-	if ss.extReadOK && ss.extChanged {
+	if ss.extReadOK && ss.extPersistedChanged {
 		rawBase = xray.EncodeCounterBaseline(ss.extNextBase)
 		hasBase = true
 	}
 
-	err := cli.StageAndCommitStats(reportToCommit, rawBase, hasBase)
-	// Always advance in-memory baselines alongside StagedReport so a transient
-	// disk error never causes double-counting on the next cycle.
-	if ss.extReadOK && ss.extChanged {
-		a.extBaseline.SetBaseline(ss.extNextBase)
+	// During normal polling, keep non-destructive emb/ext reads all-or-nothing so
+	// baselines (including unknownEpochStreak) never advance ahead of deferred deltas,
+	// and never push non-destructive xray deltas into destructive buffers.
+	if !drainSources && (ss.extReadOK || ss.embReadOK) && (reportToCommit != nil || hasBase || (ss.extReadOK && ss.extChanged)) {
+		probeReport := reportToCommit
+		probeBase := rawBase
+		probeHasBase := hasBase
+		if probeReport == nil && !probeHasBase && ss.extReadOK && ss.extChanged {
+			// Pure external hold tick (e.g. empty epoch): confirm checkpoint headroom
+			// for a normal commit before advancing unknownEpochStreak.
+			probeReport = &protocol.StatsReportPayload{
+				WindowStart: ss.winStart,
+				WindowEnd:   ss.winEnd,
+				UserDeltas:  []protocol.UserTrafficDelta{{Email: "probe", UpBytes: 1}},
+			}
+			probeBase = xray.EncodeCounterBaseline(ss.extNextBase)
+			probeHasBase = true
+		}
+		if !cli.CanCommitAll(probeReport, probeBase, probeHasBase) {
+			if len(ss.rawRegUsers) > 0 {
+				a.registry.RestoreTrafficDeltas(ss.rawRegUsers)
+			}
+			a.pendingInboundDeltas = prevPendingInbound
+			a.pendingDrainedUsers = prevPendingDrainedUsers
+			a.pendingNICDelta = mergedNIC
+
+			if ss.extReadOK && ss.extVerifiedEpoch != "" {
+				if len(ss.xrayUsers) > 0 || len(ss.xrayInbounds) > 0 {
+					a.pendingUncommittedExt = uncommittedExtSample{
+						epoch:    ss.extVerifiedEpoch,
+						users:    mergeStatsUserDeltas(nil, ss.xrayUsers, nil),
+						inbounds: append([]protocol.InboundTrafficDelta(nil), ss.xrayInbounds...),
+					}
+				} else {
+					a.pendingUncommittedExt = uncommittedExtSample{}
+				}
+			}
+
+			if len(ss.rawForward) > 0 {
+				fwdOnly := &protocol.StatsReportPayload{
+					WindowStart:   ss.winStart,
+					WindowEnd:     ss.winEnd,
+					ForwardDeltas: ss.rawForward,
+				}
+				rem, err := cli.StageAndCommitStatsWithRemainder(fwdOnly, nil, false)
+				a.restoreRemainderLocked(rem)
+				return err
+			}
+			return cli.FlushCheckpoint()
+		}
 	}
-	if ss.embReadOK {
-		a.embBaseline.SetBaseline(ss.embNextBase)
+
+	a.pendingInboundDeltas = nil
+	a.pendingDrainedUsers = nil
+	a.pendingNICDelta = protocol.NICDelta{}
+
+	rem, err := cli.StageAndCommitStatsWithRemainder(reportToCommit, rawBase, hasBase)
+	a.restoreRemainderLocked(rem)
+
+	// Advance in-memory baselines when accepted (or when draining immediately before
+	// runtime stop, where unaccepted deltas were saved into additive pending buffers).
+	if drainSources || rem == nil {
+		if ss.extReadOK && (ss.extVerifiedEpoch != "" || ss.extPersistedChanged) {
+			a.pendingUncommittedExt = uncommittedExtSample{}
+		}
+		if ss.extReadOK && ss.extChanged {
+			a.extBaseline.SetBaseline(ss.extNextBase)
+		}
+		if ss.embReadOK {
+			a.embBaseline.SetBaseline(ss.embNextBase)
+		}
 	}
 	return err
 }
@@ -847,8 +1158,9 @@ func run(args []string) error {
 		XrayVersionFn: func() string {
 			return rt.xrayVersion(ctx)
 		},
-		ConfigVersionFn: rt.xrayCtrl.ConfigVersion,
-		ConfigHashFn:    rt.xrayCtrl.ConfigHash,
+		ConfigVersionFn:    rt.xrayCtrl.ConfigVersion,
+		ConfigHashFn:       rt.xrayCtrl.ConfigHash,
+		RateLimitVersionFn: rt.registry.LastAppliedVersion,
 		OnDynamicAck: func(info control.RegisterAckInfo) {
 			rt.applyDynamicAck(ctx, info)
 		},

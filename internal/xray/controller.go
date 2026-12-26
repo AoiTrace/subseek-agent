@@ -256,6 +256,55 @@ func (c *Controller) disableLocked(ctx context.Context) error {
 	return stopErr
 }
 
+// ConvergeMode reconciles the controller mode to targetMode ("embedded", "external",
+// or "disabled"). When switching between active modes, the previous runtime is drained
+// via beforeRuntimeStop and stopped, and cached config version/hash are reset to 0 so
+// the next heartbeat or pull fetches a fresh full config for the target runtime.
+func (c *Controller) ConvergeMode(ctx context.Context, targetMode string) (bool, error) {
+	if targetMode != ModeDisabled && targetMode != ModeEmbedded && targetMode != ModeExternal {
+		return false, nil
+	}
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	if targetMode == ModeDisabled {
+		c.mu.Lock()
+		changed := c.mode != ModeDisabled
+		c.mu.Unlock()
+		return changed, c.disableLocked(ctx)
+	}
+
+	c.mu.Lock()
+	prevMode := c.mode
+	emb := c.embedded
+	ext := c.external
+	c.mu.Unlock()
+
+	if prevMode == targetMode {
+		return false, nil
+	}
+
+	var stopErr error
+	if prevMode == ModeExternal {
+		if ext != nil && ext.IsRunning(ctx) {
+			c.invokeBeforeRuntimeStop()
+			stopErr = ext.Stop(ctx)
+		}
+	} else if prevMode == ModeEmbedded {
+		if emb != nil && emb.IsRunning() {
+			c.invokeBeforeRuntimeStop()
+			stopErr = emb.Stop()
+		}
+	}
+
+	c.mu.Lock()
+	c.mode = targetMode
+	c.configVersion = 0
+	c.configHash = ""
+	c.mu.Unlock()
+	return true, stopErr
+}
+
 // EnsureActiveMode transitions the controller out of ModeDisabled into targetMode
 // ("embedded" or "external") and resets cached config version/hash so the next
 // heartbeat or pull triggers a full config sync. It is a no-op if already active.
@@ -426,6 +475,8 @@ func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPa
 		}
 		c.mu.Lock()
 		c.mode = ModeEmbedded
+		c.configVersion = 0
+		c.configHash = ""
 		c.lastJSON = append([]byte(nil), cfgBytes...)
 		c.mu.Unlock()
 		return wproto.XrayModeSwitchResultPayload{
@@ -433,6 +484,7 @@ func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPa
 			ActiveMode:   ModeEmbedded,
 			MergedFiles:  mergedCount,
 			GeoDataReady: geoReady,
+			NeedFullSync: true,
 		}
 	}
 
@@ -565,11 +617,17 @@ func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPa
 
 	c.mu.Lock()
 	c.mode = ModeExternal
+	c.configVersion = 0
+	c.configHash = ""
 	if len(cfgBytes) > 0 {
 		c.lastJSON = append([]byte(nil), cfgBytes...)
 	}
 	c.mu.Unlock()
-	return wproto.XrayModeSwitchResultPayload{OK: true, ActiveMode: ModeExternal}
+	return wproto.XrayModeSwitchResultPayload{
+		OK:           true,
+		ActiveMode:   ModeExternal,
+		NeedFullSync: true,
+	}
 }
 
 // SyncConfig applies full or nested delta config syncs against the active runtime
@@ -874,6 +932,9 @@ func (c *Controller) SyncConfig(ctx context.Context, req wproto.XrayConfigSyncPa
 func loadConfDirWithOverride(dir string) (*conf.Config, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, nil
+	}
+	if err := checkConfDirLateOverrideConflicts(dir); err != nil {
+		return nil, err
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

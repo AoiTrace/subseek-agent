@@ -603,6 +603,16 @@ func (m *Manager) Status() protocol.TunnelSyncResultPayload {
 	}
 }
 
+// Disable stops all active tunnel servers, clients, degraded recovery loops, and resets
+// the synced version so the Manager can cleanly re-enable via Sync after role re-promotion.
+func (m *Manager) Disable() error {
+	err := m.Close()
+	m.mu.Lock()
+	m.version = 0
+	m.mu.Unlock()
+	return err
+}
+
 // Close shuts down all tunnel servers and clients and waits for complete exit.
 func (m *Manager) Close() error {
 	m.syncMu.Lock()

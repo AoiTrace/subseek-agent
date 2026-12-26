@@ -62,11 +62,22 @@ jobs:
             if [[ "${GOOS}" == "windows" ]]; then
               EXT=".exe"
             fi
-            OUT="dist/subseek-agent-${GOOS}-${GOARCH}${EXT}"
+            BIN_NAME="subseek-agent-${GOOS}-${GOARCH}${EXT}"
+            OUT="dist/${BIN_NAME}"
             echo "Building ${OUT} (version=${VERSION})"
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
               go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" \
               -o "${OUT}" ./cmd/subseek-agent
+            PKG_DIR="$(mktemp -d)"
+            cp "${OUT}" LICENSE THIRD_PARTY_NOTICES.md "${PKG_DIR}/"
+            if [[ "${GOOS}" == "windows" ]]; then
+              ARCHIVE="$(pwd)/dist/subseek-agent-${GOOS}-${GOARCH}.zip"
+              (cd "${PKG_DIR}" && zip -q -9 "${ARCHIVE}" "${BIN_NAME}" LICENSE THIRD_PARTY_NOTICES.md)
+            else
+              ARCHIVE="dist/subseek-agent-${GOOS}-${GOARCH}.tar.gz"
+              tar -C "${PKG_DIR}" -czf "${ARCHIVE}" "${BIN_NAME}" LICENSE THIRD_PARTY_NOTICES.md
+            fi
+            rm -rf "${PKG_DIR}"
           done
           (cd dist && sha256sum subseek-agent-* > checksums.txt)
           cp LICENSE THIRD_PARTY_NOTICES.md dist/

@@ -25,6 +25,11 @@ func AllowsNginx(role string) bool {
 	return role == "" || role == RoleFull || role == RoleMonitorOnly
 }
 
+// AllowsForward reports whether the role permits running forwarding and reverse tunnel engines.
+func AllowsForward(role string) bool {
+	return role == "" || role == RoleFull || role == RoleLiteLanding
+}
+
 // MaxProbeConcurrency returns the max Reality SNI probe concurrency allowed for the role.
 func MaxProbeConcurrency(role string) int {
 	if role == RoleLiteLanding {
