@@ -13,12 +13,89 @@ import (
 // CounterBaseline stores the last durably reported monotonic counter snapshot
 // for an external Xray process (queried strictly with reset=false).
 type CounterBaseline struct {
-	Users              map[string][2]int64 `json:"users,omitempty"`
-	Inbounds           map[string][2]int64 `json:"inbounds,omitempty"`
-	Outbounds          map[string][2]int64 `json:"outbounds,omitempty"`
-	InstanceEpoch      string              `json:"instance_epoch,omitempty"`
-	UpdatedAt          int64               `json:"updated_at,omitempty"`
-	unknownEpochStreak int
+	Users                    map[string][2]int64 `json:"users,omitempty"`
+	Inbounds                 map[string][2]int64 `json:"inbounds,omitempty"`
+	Outbounds                map[string][2]int64 `json:"outbounds,omitempty"`
+	InstanceEpoch            string              `json:"instance_epoch,omitempty"`
+	LastVerifiedEpoch        string              `json:"last_verified_epoch,omitempty"`
+	DegradedEmittedUsers     map[string][2]int64 `json:"degraded_emitted_users,omitempty"`
+	DegradedEmittedInbounds  map[string][2]int64 `json:"degraded_emitted_inbounds,omitempty"`
+	DegradedEmittedOutbounds map[string][2]int64 `json:"degraded_emitted_outbounds,omitempty"`
+	UpdatedAt                int64               `json:"updated_at,omitempty"`
+	unknownEpochStreak       int
+}
+
+func computeDegradedMapDelta(current, baseline, emitted map[string][2]int64) (delta, nextEmitted map[string][2]int64) {
+	if len(current) == 0 {
+		return nil, nil
+	}
+	for k, cur := range current {
+		base := baseline[k]
+		var d [2]int64
+		em := emitted[k]
+		for dir := 0; dir < 2; dir++ {
+			if cur[dir] < base[dir] {
+				// Counter decreased during unknown epoch: new process generation started.
+				d[dir] = cur[dir]
+				em[dir] = cur[dir]
+			} else {
+				d[dir] = cur[dir] - base[dir]
+				em[dir] += d[dir]
+			}
+		}
+		if d[0] > 0 || d[1] > 0 {
+			if delta == nil {
+				delta = make(map[string][2]int64)
+			}
+			delta[k] = d
+		}
+		if em[0] > 0 || em[1] > 0 {
+			if nextEmitted == nil {
+				nextEmitted = make(map[string][2]int64)
+			}
+			nextEmitted[k] = em
+		}
+	}
+	return delta, nextEmitted
+}
+
+func computeReconciledMapDelta(current, baseline, emitted map[string][2]int64) map[string][2]int64 {
+	if len(current) == 0 {
+		return nil
+	}
+	var out map[string][2]int64
+	for k, cur := range current {
+		base := baseline[k]
+		em := emitted[k]
+		var d [2]int64
+		for dir := 0; dir < 2; dir++ {
+			if cur[dir] < base[dir] {
+				// Strictly smaller than last degraded reading => restarted again after degraded read.
+				d[dir] = cur[dir]
+			} else if cur[dir] > em[dir] {
+				d[dir] = cur[dir] - em[dir]
+			}
+		}
+		if d[0] > 0 || d[1] > 0 {
+			if out == nil {
+				out = make(map[string][2]int64)
+			}
+			out[k] = d
+		}
+	}
+	return out
+}
+
+// SamePersisted reports whether two baselines match across all persisted counter maps and epoch metadata.
+func (cb CounterBaseline) SamePersisted(other CounterBaseline) bool {
+	return cb.InstanceEpoch == other.InstanceEpoch &&
+		cb.LastVerifiedEpoch == other.LastVerifiedEpoch &&
+		counterMapsEqual(cb.Users, other.Users) &&
+		counterMapsEqual(cb.Inbounds, other.Inbounds) &&
+		counterMapsEqual(cb.Outbounds, other.Outbounds) &&
+		counterMapsEqual(cb.DegradedEmittedUsers, other.DegradedEmittedUsers) &&
+		counterMapsEqual(cb.DegradedEmittedInbounds, other.DegradedEmittedInbounds) &&
+		counterMapsEqual(cb.DegradedEmittedOutbounds, other.DegradedEmittedOutbounds)
 }
 
 func cloneCounterMap(in map[string][2]int64) map[string][2]int64 {
@@ -79,12 +156,16 @@ type ExternalStatsBaseline struct {
 
 func cloneCounterBaseline(st CounterBaseline) CounterBaseline {
 	return CounterBaseline{
-		Users:              cloneCounterMap(st.Users),
-		Inbounds:           cloneCounterMap(st.Inbounds),
-		Outbounds:          cloneCounterMap(st.Outbounds),
-		InstanceEpoch:      st.InstanceEpoch,
-		UpdatedAt:          st.UpdatedAt,
-		unknownEpochStreak: st.unknownEpochStreak,
+		Users:                    cloneCounterMap(st.Users),
+		Inbounds:                 cloneCounterMap(st.Inbounds),
+		Outbounds:                cloneCounterMap(st.Outbounds),
+		InstanceEpoch:            st.InstanceEpoch,
+		LastVerifiedEpoch:        st.LastVerifiedEpoch,
+		DegradedEmittedUsers:     cloneCounterMap(st.DegradedEmittedUsers),
+		DegradedEmittedInbounds:  cloneCounterMap(st.DegradedEmittedInbounds),
+		DegradedEmittedOutbounds: cloneCounterMap(st.DegradedEmittedOutbounds),
+		UpdatedAt:                st.UpdatedAt,
+		unknownEpochStreak:       st.unknownEpochStreak,
 	}
 }
 
@@ -148,11 +229,15 @@ func (b *ExternalStatsBaseline) Snapshot() CounterBaseline {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return CounterBaseline{
-		Users:         cloneCounterMap(b.state.Users),
-		Inbounds:      cloneCounterMap(b.state.Inbounds),
-		Outbounds:     cloneCounterMap(b.state.Outbounds),
-		InstanceEpoch: b.state.InstanceEpoch,
-		UpdatedAt:     b.state.UpdatedAt,
+		Users:                    cloneCounterMap(b.state.Users),
+		Inbounds:                 cloneCounterMap(b.state.Inbounds),
+		Outbounds:                cloneCounterMap(b.state.Outbounds),
+		InstanceEpoch:            b.state.InstanceEpoch,
+		LastVerifiedEpoch:        b.state.LastVerifiedEpoch,
+		DegradedEmittedUsers:     cloneCounterMap(b.state.DegradedEmittedUsers),
+		DegradedEmittedInbounds:  cloneCounterMap(b.state.DegradedEmittedInbounds),
+		DegradedEmittedOutbounds: cloneCounterMap(b.state.DegradedEmittedOutbounds),
+		UpdatedAt:                b.state.UpdatedAt,
 	}
 }
 
@@ -221,13 +306,70 @@ func (b *ExternalStatsBaseline) ComputeDeltasWithEpoch(
 			next.unknownEpochStreak = nextStreak
 			return nil, nil, nil, next
 		}
-		// Persistent /proc loss: explicitly degrade to epochless monotonic diffing so telemetry recovers.
-		nextStreak = 0
+		// Persistent /proc loss: enter degraded provisional diffing while preserving
+		// LastVerifiedEpoch and accumulating DegradedEmitted* for exact reconciliation.
+		var degU, degI, degO map[string][2]int64
+		userDeltas, degU = computeDegradedMapDelta(users, b.state.Users, b.state.DegradedEmittedUsers)
+		inboundDeltas, degI = computeDegradedMapDelta(inbounds, b.state.Inbounds, b.state.DegradedEmittedInbounds)
+		outboundDeltas, degO = computeDegradedMapDelta(outbounds, b.state.Outbounds, b.state.DegradedEmittedOutbounds)
+		next = CounterBaseline{
+			Users:                    cloneCounterMap(users),
+			Inbounds:                 cloneCounterMap(inbounds),
+			Outbounds:                cloneCounterMap(outbounds),
+			InstanceEpoch:            "",
+			LastVerifiedEpoch:        b.state.InstanceEpoch,
+			DegradedEmittedUsers:     degU,
+			DegradedEmittedInbounds:  degI,
+			DegradedEmittedOutbounds: degO,
+			UpdatedAt:                time.Now().UTC().Unix(),
+			unknownEpochStreak:       0,
+		}
+		return userDeltas, inboundDeltas, outboundDeltas, next
+	}
+
+	// Already in degraded mode and /proc is still returning empty epoch.
+	if b.state.InstanceEpoch == "" && b.state.LastVerifiedEpoch != "" && curEpoch == "" {
+		var degU, degI, degO map[string][2]int64
+		userDeltas, degU = computeDegradedMapDelta(users, b.state.Users, b.state.DegradedEmittedUsers)
+		inboundDeltas, degI = computeDegradedMapDelta(inbounds, b.state.Inbounds, b.state.DegradedEmittedInbounds)
+		outboundDeltas, degO = computeDegradedMapDelta(outbounds, b.state.Outbounds, b.state.DegradedEmittedOutbounds)
+		next = CounterBaseline{
+			Users:                    cloneCounterMap(users),
+			Inbounds:                 cloneCounterMap(inbounds),
+			Outbounds:                cloneCounterMap(outbounds),
+			InstanceEpoch:            "",
+			LastVerifiedEpoch:        b.state.LastVerifiedEpoch,
+			DegradedEmittedUsers:     degU,
+			DegradedEmittedInbounds:  degI,
+			DegradedEmittedOutbounds: degO,
+			UpdatedAt:                time.Now().UTC().Unix(),
+			unknownEpochStreak:       0,
+		}
+		return userDeltas, inboundDeltas, outboundDeltas, next
+	}
+
+	// Recovering from degraded mode to a verified epoch.
+	if b.state.InstanceEpoch == "" && b.state.LastVerifiedEpoch != "" && curEpoch != "" {
+		if curEpoch == b.state.LastVerifiedEpoch {
+			userDeltas = computeCounterMapDelta(users, b.state.Users, false)
+			inboundDeltas = computeCounterMapDelta(inbounds, b.state.Inbounds, false)
+			outboundDeltas = computeCounterMapDelta(outbounds, b.state.Outbounds, false)
+		} else {
+			userDeltas = computeReconciledMapDelta(users, b.state.Users, b.state.DegradedEmittedUsers)
+			inboundDeltas = computeReconciledMapDelta(inbounds, b.state.Inbounds, b.state.DegradedEmittedInbounds)
+			outboundDeltas = computeReconciledMapDelta(outbounds, b.state.Outbounds, b.state.DegradedEmittedOutbounds)
+		}
+		next = CounterBaseline{
+			Users:         cloneCounterMap(users),
+			Inbounds:      cloneCounterMap(inbounds),
+			Outbounds:     cloneCounterMap(outbounds),
+			InstanceEpoch: curEpoch,
+			UpdatedAt:     time.Now().UTC().Unix(),
+		}
+		return userDeltas, inboundDeltas, outboundDeltas, next
 	}
 
 	restarted := curEpoch != "" && b.state.InstanceEpoch != "" && curEpoch != b.state.InstanceEpoch
-	nextEpoch := curEpoch
-
 	userDeltas = computeCounterMapDelta(users, b.state.Users, restarted)
 	inboundDeltas = computeCounterMapDelta(inbounds, b.state.Inbounds, restarted)
 	outboundDeltas = computeCounterMapDelta(outbounds, b.state.Outbounds, restarted)
@@ -235,20 +377,15 @@ func (b *ExternalStatsBaseline) ComputeDeltasWithEpoch(
 		Users:              cloneCounterMap(users),
 		Inbounds:           cloneCounterMap(inbounds),
 		Outbounds:          cloneCounterMap(outbounds),
-		InstanceEpoch:      nextEpoch,
+		InstanceEpoch:      curEpoch,
 		UpdatedAt:          time.Now().UTC().Unix(),
-		unknownEpochStreak: nextStreak,
+		unknownEpochStreak: 0,
 	}
 	return userDeltas, inboundDeltas, outboundDeltas, next
 }
 
 func (b *ExternalStatsBaseline) persistedChangedLocked(next CounterBaseline) bool {
-	if next.InstanceEpoch != b.state.InstanceEpoch {
-		return true
-	}
-	return !counterMapsEqual(b.state.Users, next.Users) ||
-		!counterMapsEqual(b.state.Inbounds, next.Inbounds) ||
-		!counterMapsEqual(b.state.Outbounds, next.Outbounds)
+	return !b.state.SamePersisted(next)
 }
 
 // PersistedChanged reports whether next differs from the committed counter maps

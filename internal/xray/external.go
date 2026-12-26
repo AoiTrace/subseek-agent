@@ -171,13 +171,33 @@ func (e *ExternalManager) InvalidateVersionCache() {
 }
 
 // Stop stops the external Xray systemd service (or falls back to pkill binary name safely).
+// Returns a non-nil error if the process remains active or stop commands fail.
 func (e *ExternalManager) Stop(ctx context.Context) error {
 	defer e.InvalidateVersionCache()
-	if _, err := e.runner()(ctx, "systemctl", "stop", e.ServiceName); err == nil {
-		return nil
+	stopOut, stopErr := e.runner()(ctx, "systemctl", "stop", e.ServiceName)
+	var pkillOut []byte
+	var pkillErr error
+	if stopErr != nil && e.BinaryPath != "" {
+		pkillOut, pkillErr = e.runner()(ctx, "pkill", "-x", filepath.Base(e.BinaryPath))
 	}
-	if e.BinaryPath != "" {
-		_, _ = e.runner()(ctx, "pkill", "-x", filepath.Base(e.BinaryPath))
+	stillRunning := e.IsRunning(ctx)
+	if stillRunning {
+		if stopErr != nil {
+			if pkillErr != nil {
+				return fmt.Errorf("external xray %s still running after stop (%v: %s) and pkill (%v: %s)",
+					e.ServiceName, stopErr, strings.TrimSpace(string(stopOut)), pkillErr, strings.TrimSpace(string(pkillOut)))
+			}
+			return fmt.Errorf("external xray %s still running after stop (%v: %s)",
+				e.ServiceName, stopErr, strings.TrimSpace(string(stopOut)))
+		}
+		return fmt.Errorf("external xray %s still running after systemctl stop", e.ServiceName)
+	}
+	if stopErr != nil && (e.BinaryPath == "" || pkillErr != nil) {
+		if pkillErr != nil {
+			return fmt.Errorf("stop external xray %s failed: systemctl (%v: %s), pkill (%v: %s)",
+				e.ServiceName, stopErr, strings.TrimSpace(string(stopOut)), pkillErr, strings.TrimSpace(string(pkillOut)))
+		}
+		return fmt.Errorf("systemctl stop %s failed: %w (%s)", e.ServiceName, stopErr, strings.TrimSpace(string(stopOut)))
 	}
 	return nil
 }

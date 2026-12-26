@@ -248,12 +248,16 @@ func (c *Controller) disableLocked(ctx context.Context) error {
 		stopErr = emb.Stop()
 	}
 
+	if stopErr != nil {
+		return stopErr
+	}
+
 	c.mu.Lock()
 	c.mode = ModeDisabled
 	c.configVersion = 0
 	c.configHash = ""
 	c.mu.Unlock()
-	return stopErr
+	return nil
 }
 
 // ConvergeMode reconciles the controller mode to targetMode ("embedded", "external",
@@ -269,9 +273,12 @@ func (c *Controller) ConvergeMode(ctx context.Context, targetMode string) (bool,
 
 	if targetMode == ModeDisabled {
 		c.mu.Lock()
-		changed := c.mode != ModeDisabled
+		wasActive := c.mode != ModeDisabled
 		c.mu.Unlock()
-		return changed, c.disableLocked(ctx)
+		if err := c.disableLocked(ctx); err != nil {
+			return false, err
+		}
+		return wasActive, nil
 	}
 
 	c.mu.Lock()
@@ -297,12 +304,16 @@ func (c *Controller) ConvergeMode(ctx context.Context, targetMode string) (bool,
 		}
 	}
 
+	if stopErr != nil {
+		return false, stopErr
+	}
+
 	c.mu.Lock()
 	c.mode = targetMode
 	c.configVersion = 0
 	c.configHash = ""
 	c.mu.Unlock()
-	return true, stopErr
+	return true, nil
 }
 
 // EnsureActiveMode transitions the controller out of ModeDisabled into targetMode
@@ -374,7 +385,7 @@ func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPa
 		}
 		return wproto.XrayModeSwitchResultPayload{
 			OK:         err == nil,
-			ActiveMode: ModeDisabled,
+			ActiveMode: c.Mode(),
 			Error:      errMsg,
 		}
 	}

@@ -144,7 +144,18 @@ func (e *NFTablesEngine) Status() []protocol.ForwardRuleStatus {
 	return out
 }
 
+func isNFTMissingErr(out []byte, err error) bool {
+	msg := strings.ToLower(string(out) + " " + err.Error())
+	return strings.Contains(msg, "no such file") || strings.Contains(msg, "does not exist")
+}
+
 func (e *NFTablesEngine) Close() error {
-	_, _ = e.runner()(context.Background(), nil, "nft", "delete", "table", "inet", NFTablesTableName)
+	out, err := e.runner()(context.Background(), nil, "nft", "delete", "table", "inet", NFTablesTableName)
+	if err != nil && !isNFTMissingErr(out, err) {
+		return fmt.Errorf("nft delete table inet %s failed: %w (%s)", NFTablesTableName, err, strings.TrimSpace(string(out)))
+	}
+	e.mu.Lock()
+	e.rules = nil
+	e.mu.Unlock()
 	return nil
 }

@@ -2,6 +2,7 @@ package forward
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -113,8 +114,24 @@ func (e *IPTablesEngine) Status() []protocol.ForwardRuleStatus {
 	return out
 }
 
+func isIPTablesMissingChainErr(out []byte, err error) bool {
+	msg := strings.ToLower(string(out) + " " + err.Error())
+	return strings.Contains(msg, "no chain") || strings.Contains(msg, "does not exist")
+}
+
 func (e *IPTablesEngine) Close() error {
-	_, _ = e.runner()(context.Background(), nil, "iptables", "-t", "nat", "-F", IPTablesPreChain)
-	_, _ = e.runner()(context.Background(), nil, "iptables", "-t", "nat", "-F", IPTablesPostChain)
+	var errs []error
+	for _, chain := range []string{IPTablesPreChain, IPTablesPostChain} {
+		out, err := e.runner()(context.Background(), nil, "iptables", "-t", "nat", "-F", chain)
+		if err != nil && !isIPTablesMissingChainErr(out, err) {
+			errs = append(errs, fmt.Errorf("iptables -t nat -F %s failed: %w (%s)", chain, err, strings.TrimSpace(string(out))))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	e.mu.Lock()
+	e.rules = nil
+	e.mu.Unlock()
 	return nil
 }

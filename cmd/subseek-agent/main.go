@@ -32,21 +32,12 @@ import (
 // Version is injected at build time via -ldflags "-X main.Version=...".
 var Version = "0.1.0"
 
-type uncommittedExtSample struct {
-	epoch    string
-	users    []protocol.UserTrafficDelta
-	inbounds []protocol.InboundTrafficDelta
-}
-
 type agentRuntime struct {
 	mu          sync.Mutex
 	sampleMu    sync.Mutex
 	windowStart time.Time
 
-	pendingInboundDeltas  []protocol.InboundTrafficDelta
-	pendingDrainedUsers   []protocol.UserTrafficDelta
-	pendingNICDelta       protocol.NICDelta
-	pendingUncommittedExt uncommittedExtSample
+	carryOverReport *protocol.StatsReportPayload
 
 	cfg         *config.Config
 	registry    *limiter.Registry
@@ -184,7 +175,30 @@ func (a *agentRuntime) applyDynamicAck(ctx context.Context, info control.Registe
 		if err != nil {
 			log.Printf("subseek-agent: converge xray mode %s failed: %v", targetXrayMode, err)
 		}
-		if (changed || disableXray) && a.client != nil {
+		if (changed || (disableXray && err == nil)) && a.client != nil {
+			a.client.SetConfigVersion(0)
+		}
+	}
+}
+
+func (a *agentRuntime) retryPendingDemotionCleanup(ctx context.Context) {
+	a.mu.Lock()
+	role := a.cfg.Role
+	cfgXrayMode := a.cfg.XrayMode
+	a.mu.Unlock()
+
+	if !protocol.AllowsForward(role) && a.fwdMgr.ActiveEngine() != "" {
+		if err := a.fwdMgr.Disable(); err != nil {
+			log.Printf("subseek-agent: retry disable forward failed: %v", err)
+		}
+	}
+	if (cfgXrayMode == xray.ModeDisabled || !protocol.AllowsXray(role)) && a.xrayCtrl.Mode() != xray.ModeDisabled {
+		retryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		changed, err := a.xrayCtrl.ConvergeMode(retryCtx, xray.ModeDisabled)
+		cancel()
+		if err != nil {
+			log.Printf("subseek-agent: retry disable xray failed: %v", err)
+		} else if changed && a.client != nil {
 			a.client.SetConfigVersion(0)
 		}
 	}
@@ -410,7 +424,6 @@ type sampledStats struct {
 	embNextBase         xray.CounterBaseline
 	extReadOK           bool
 	extNextBase         xray.CounterBaseline
-	extVerifiedEpoch    string
 	extChanged          bool
 	extPersistedChanged bool
 }
@@ -454,10 +467,65 @@ func mergeInboundTrafficDeltas(dst, src []protocol.InboundTrafficDelta) []protoc
 		idx[s.Tag] = len(dst)
 		dst = append(dst, s)
 	}
-	sort.Slice(dst, func(i, j int) bool {
-		return dst[i].Tag < dst[j].Tag
-	})
 	return dst
+}
+
+type forwardDeltaKey struct {
+	ruleID        string
+	revision      int64
+	chainID       string
+	hopIndex      int
+	userPackageID int64
+}
+
+func makeForwardDeltaKey(d protocol.ForwardTrafficDelta) forwardDeltaKey {
+	return forwardDeltaKey{
+		ruleID:        d.RuleID,
+		revision:      d.Revision,
+		chainID:       d.ChainID,
+		hopIndex:      d.HopIndex,
+		userPackageID: d.UserPackageID,
+	}
+}
+
+func mergeForwardTrafficDeltasFIFO(dst, src []protocol.ForwardTrafficDelta, resetActiveConns bool) []protocol.ForwardTrafficDelta {
+	if len(src) == 0 {
+		return dst
+	}
+	out := make([]protocol.ForwardTrafficDelta, 0, len(dst)+len(src))
+	idx := make(map[forwardDeltaKey]int, len(dst)+len(src))
+	add := func(d protocol.ForwardTrafficDelta, preferIncomingConns bool) {
+		if d.UpBytes == 0 && d.DownBytes == 0 && len(d.ClientIPs) == 0 {
+			return
+		}
+		if resetActiveConns {
+			d.ActiveConns = 0
+		}
+		k := makeForwardDeltaKey(d)
+		if i, ok := idx[k]; ok {
+			out[i].UpBytes += d.UpBytes
+			out[i].DownBytes += d.DownBytes
+			if resetActiveConns {
+				out[i].ActiveConns = 0
+			} else if preferIncomingConns {
+				out[i].ActiveConns = d.ActiveConns
+			}
+			out[i].ClientIPs = mergeUniqueStrings(out[i].ClientIPs, d.ClientIPs)
+			return
+		}
+		if len(d.ClientIPs) > 0 {
+			d.ClientIPs = append([]string(nil), d.ClientIPs...)
+		}
+		idx[k] = len(out)
+		out = append(out, d)
+	}
+	for _, d := range dst {
+		add(d, false)
+	}
+	for _, d := range src {
+		add(d, true)
+	}
+	return out
 }
 
 func mergeAdditiveUserDeltas(dst, src []protocol.UserTrafficDelta) []protocol.UserTrafficDelta {
@@ -524,11 +592,99 @@ func mergeAdditiveUserDeltas(dst, src []protocol.UserTrafficDelta) []protocol.Us
 	for _, d := range src {
 		add(d, true)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Email != out[j].Email {
-			return out[i].Email < out[j].Email
+
+	// Coalesce an untagged ("", email) entry into the sole non-empty InboundTag entry
+	// for that same email, mirroring mergeStatsUserDeltas so cross-cycle
+	// carryOver + untagged external counters never split and cause double-billing or loss.
+	nonEmptyTags := make(map[string]map[string]struct{}, len(out))
+	for _, d := range out {
+		if d.InboundTag == "" {
+			continue
 		}
-		return out[i].InboundTag < out[j].InboundTag
+		set := nonEmptyTags[d.Email]
+		if set == nil {
+			set = make(map[string]struct{})
+			nonEmptyTags[d.Email] = set
+		}
+		set[d.InboundTag] = struct{}{}
+	}
+	removeIdx := make(map[int]struct{})
+	for i := range out {
+		if out[i].InboundTag != "" {
+			continue
+		}
+		tags := nonEmptyTags[out[i].Email]
+		if len(tags) != 1 {
+			continue
+		}
+		var onlyTag string
+		for tag := range tags {
+			onlyTag = tag
+		}
+		tIdx, ok := idx[userInboundKey{email: out[i].Email, inboundTag: onlyTag}]
+		if !ok || tIdx == i {
+			continue
+		}
+		out[tIdx].UpBytes += out[i].UpBytes
+		out[tIdx].DownBytes += out[i].DownBytes
+		if out[i].PeakUpBPS > out[tIdx].PeakUpBPS {
+			out[tIdx].PeakUpBPS = out[i].PeakUpBPS
+		}
+		if out[i].PeakDownBPS > out[tIdx].PeakDownBPS {
+			out[tIdx].PeakDownBPS = out[i].PeakDownBPS
+		}
+		if out[i].ActiveConns > out[tIdx].ActiveConns {
+			out[tIdx].ActiveConns = out[i].ActiveConns
+		}
+		out[tIdx].OnlineIPs = mergeUniqueStrings(out[tIdx].OnlineIPs, out[i].OnlineIPs)
+		out[tIdx].OnlineIPDetails = mergeUniqueOnlineIPDetails(out[tIdx].OnlineIPDetails, out[i].OnlineIPDetails)
+		removeIdx[i] = struct{}{}
+	}
+	if len(removeIdx) > 0 {
+		compacted := make([]protocol.UserTrafficDelta, 0, len(out)-len(removeIdx))
+		for i, d := range out {
+			if _, drop := removeIdx[i]; drop {
+				continue
+			}
+			compacted = append(compacted, d)
+		}
+		out = compacted
+	}
+
+	return out
+}
+
+func mergeUniqueOnlineIPDetails(a, b []protocol.OnlineIPInfo) []protocol.OnlineIPInfo {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]int, len(a)+len(b))
+	out := make([]protocol.OnlineIPInfo, 0, len(a)+len(b))
+	addInfo := func(info protocol.OnlineIPInfo, maxConn bool) {
+		if idx, ok := seen[info.IP]; ok {
+			if maxConn {
+				if info.ConnCount > out[idx].ConnCount {
+					out[idx].ConnCount = info.ConnCount
+				}
+			} else {
+				out[idx].ConnCount += info.ConnCount
+			}
+			if info.FirstSeenAt > 0 && (out[idx].FirstSeenAt == 0 || info.FirstSeenAt < out[idx].FirstSeenAt) {
+				out[idx].FirstSeenAt = info.FirstSeenAt
+			}
+			return
+		}
+		seen[info.IP] = len(out)
+		out = append(out, info)
+	}
+	for _, info := range a {
+		addInfo(info, false)
+	}
+	for _, info := range b {
+		addInfo(info, true)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].IP < out[j].IP
 	})
 	return out
 }
@@ -615,7 +771,6 @@ func (a *agentRuntime) sampleStatsWithOptions(sampleDeferrable bool) sampledStat
 				uDelta, iDelta, _, nb := a.extBaseline.ComputeDeltasWithEpoch(userTotals, inbTotals, outTotals, verifiedEpoch)
 				ss.extReadOK = true
 				ss.extNextBase = nb
-				ss.extVerifiedEpoch = verifiedEpoch
 				ss.extChanged = a.extBaseline.Changed(nb)
 				ss.extPersistedChanged = a.extBaseline.PersistedChanged(nb)
 				xrayUsers = uDelta
@@ -700,29 +855,277 @@ func hasStatsContent(p *protocol.StatsReportPayload) bool {
 }
 
 func (a *agentRuntime) restoreRemainderLocked(rem *protocol.StatsReportPayload) {
-	if rem == nil {
+	if !hasStatsContent(rem) {
 		return
 	}
-	if len(rem.UserDeltas) > 0 {
-		// Unaccepted remainders from a committed/drained window are cross-generation
-		// and must merge additively rather than going back into registry's max-merge pool.
-		a.pendingDrainedUsers = mergeAdditiveUserDeltas(a.pendingDrainedUsers, rem.UserDeltas)
+	if a.carryOverReport == nil {
+		a.carryOverReport = &protocol.StatsReportPayload{
+			WindowStart: rem.WindowStart,
+			WindowEnd:   rem.WindowEnd,
+		}
 	}
-	if len(rem.ForwardDeltas) > 0 {
-		a.fwdMgr.RestoreDeltas(rem.ForwardDeltas)
+	if rem.WindowStart > 0 && (a.carryOverReport.WindowStart == 0 || rem.WindowStart < a.carryOverReport.WindowStart) {
+		a.carryOverReport.WindowStart = rem.WindowStart
 	}
-	if len(rem.InboundDeltas) > 0 {
-		a.pendingInboundDeltas = mergeInboundTrafficDeltas(a.pendingInboundDeltas, rem.InboundDeltas)
+	if rem.WindowEnd > a.carryOverReport.WindowEnd {
+		a.carryOverReport.WindowEnd = rem.WindowEnd
 	}
-	a.pendingNICDelta.Rx += rem.NICDelta.Rx
-	a.pendingNICDelta.Tx += rem.NICDelta.Tx
+	a.carryOverReport.UserDeltas = mergeAdditiveUserDeltas(a.carryOverReport.UserDeltas, rem.UserDeltas)
+	a.carryOverReport.InboundDeltas = mergeInboundTrafficDeltas(a.carryOverReport.InboundDeltas, rem.InboundDeltas)
+	a.carryOverReport.ForwardDeltas = mergeForwardTrafficDeltasFIFO(a.carryOverReport.ForwardDeltas, rem.ForwardDeltas, true)
+	a.carryOverReport.NICDelta.Rx += rem.NICDelta.Rx
+	a.carryOverReport.NICDelta.Tx += rem.NICDelta.Tx
+}
+
+func mergeReportsFIFO(a, b *protocol.StatsReportPayload) *protocol.StatsReportPayload {
+	if !hasStatsContent(a) && !hasStatsContent(b) {
+		return nil
+	}
+	out := &protocol.StatsReportPayload{}
+	if a != nil {
+		out.WindowStart = a.WindowStart
+		out.WindowEnd = a.WindowEnd
+		out.UserDeltas = mergeAdditiveUserDeltas(nil, a.UserDeltas)
+		out.InboundDeltas = mergeInboundTrafficDeltas(nil, a.InboundDeltas)
+		out.ForwardDeltas = mergeForwardTrafficDeltasFIFO(nil, a.ForwardDeltas, false)
+		out.NICDelta = a.NICDelta
+	}
+	if b != nil {
+		if b.WindowStart > 0 && (out.WindowStart == 0 || b.WindowStart < out.WindowStart) {
+			out.WindowStart = b.WindowStart
+		}
+		if b.WindowEnd > out.WindowEnd {
+			out.WindowEnd = b.WindowEnd
+		}
+		out.UserDeltas = mergeAdditiveUserDeltas(out.UserDeltas, b.UserDeltas)
+		out.InboundDeltas = mergeInboundTrafficDeltas(out.InboundDeltas, b.InboundDeltas)
+		out.ForwardDeltas = mergeForwardTrafficDeltasFIFO(out.ForwardDeltas, b.ForwardDeltas, false)
+		out.NICDelta.Rx += b.NICDelta.Rx
+		out.NICDelta.Tx += b.NICDelta.Tx
+	}
+	if !hasStatsContent(out) {
+		return nil
+	}
+	return out
+}
+
+func mergeCarryAndSample(prevCarry *protocol.StatsReportPayload, ss sampledStats) *protocol.StatsReportPayload {
+	win := &protocol.StatsReportPayload{
+		WindowStart:   ss.winStart,
+		WindowEnd:     ss.winEnd,
+		InboundDeltas: ss.xrayInbounds,
+		ForwardDeltas: ss.rawForward,
+		NICDelta:      ss.rawNIC,
+	}
+	if ss.report != nil {
+		win.UserDeltas = ss.report.UserDeltas
+	}
+	return mergeReportsFIFO(prevCarry, win)
+}
+
+// partitionCarryAndWindow prioritizes prevCarry ahead of newly arrived window keys
+// while keeping any same-email / same-inbound / same-forward / NIC overlap coalesced
+// inside batch1 so no key is split across two atomic checkpoint commits.
+func partitionCarryAndWindow(prevCarry, window *protocol.StatsReportPayload) (batch1, batch2 *protocol.StatsReportPayload) {
+	if !hasStatsContent(prevCarry) {
+		return window, nil
+	}
+	if !hasStatsContent(window) {
+		return prevCarry, nil
+	}
+	carryEmails := make(map[string]bool, len(prevCarry.UserDeltas))
+	for _, u := range prevCarry.UserDeltas {
+		_, baseEmail := limiter.SplitCompositeEmail(u.Email)
+		if baseEmail != "" {
+			carryEmails[baseEmail] = true
+		}
+	}
+	carryInbs := make(map[string]bool, len(prevCarry.InboundDeltas))
+	for _, ib := range prevCarry.InboundDeltas {
+		carryInbs[ib.Tag] = true
+	}
+	carryFwds := make(map[forwardDeltaKey]bool, len(prevCarry.ForwardDeltas))
+	for _, fd := range prevCarry.ForwardDeltas {
+		carryFwds[makeForwardDeltaKey(fd)] = true
+	}
+	carryHasNIC := prevCarry.NICDelta.Rx != 0 || prevCarry.NICDelta.Tx != 0
+
+	overlap := &protocol.StatsReportPayload{WindowStart: window.WindowStart, WindowEnd: window.WindowEnd}
+	newOnly := &protocol.StatsReportPayload{WindowStart: window.WindowStart, WindowEnd: window.WindowEnd}
+
+	for _, u := range window.UserDeltas {
+		_, baseEmail := limiter.SplitCompositeEmail(u.Email)
+		if carryEmails[baseEmail] {
+			overlap.UserDeltas = append(overlap.UserDeltas, u)
+		} else {
+			newOnly.UserDeltas = append(newOnly.UserDeltas, u)
+		}
+	}
+	for _, ib := range window.InboundDeltas {
+		if carryInbs[ib.Tag] {
+			overlap.InboundDeltas = append(overlap.InboundDeltas, ib)
+		} else {
+			newOnly.InboundDeltas = append(newOnly.InboundDeltas, ib)
+		}
+	}
+	for _, fd := range window.ForwardDeltas {
+		if carryFwds[makeForwardDeltaKey(fd)] {
+			overlap.ForwardDeltas = append(overlap.ForwardDeltas, fd)
+		} else {
+			newOnly.ForwardDeltas = append(newOnly.ForwardDeltas, fd)
+		}
+	}
+	if window.NICDelta.Rx != 0 || window.NICDelta.Tx != 0 {
+		if carryHasNIC {
+			overlap.NICDelta = window.NICDelta
+		} else {
+			newOnly.NICDelta = window.NICDelta
+		}
+	}
+
+	batch1 = mergeReportsFIFO(prevCarry, overlap)
+	if hasStatsContent(newOnly) {
+		batch2 = newOnly
+	}
+	return batch1, batch2
+}
+
+func buildSafeExternalBaseline(prev, next xray.CounterBaseline, committedCandidate *protocol.StatsReportPayload, rem *protocol.StatsReportPayload, acceptedAny bool) xray.CounterBaseline {
+	if rem == nil {
+		return next
+	}
+	epochChanged := prev.InstanceEpoch != next.InstanceEpoch || prev.LastVerifiedEpoch != next.LastVerifiedEpoch
+	if epochChanged && !acceptedAny {
+		return prev
+	}
+	hasEmptyTag := make(map[string]bool)
+	nonEmptyTags := make(map[string]map[string]struct{})
+	if committedCandidate != nil {
+		for _, d := range committedCandidate.UserDeltas {
+			if d.InboundTag == "" {
+				hasEmptyTag[d.Email] = true
+				continue
+			}
+			set := nonEmptyTags[d.Email]
+			if set == nil {
+				set = make(map[string]struct{})
+				nonEmptyTags[d.Email] = set
+			}
+			set[d.InboundTag] = struct{}{}
+		}
+	}
+	remUsers := make(map[userInboundKey]bool, len(rem.UserDeltas))
+	for _, u := range rem.UserDeltas {
+		remUsers[userInboundKey{email: u.Email, inboundTag: u.InboundTag}] = true
+	}
+	remInbounds := make(map[string]bool, len(rem.InboundDeltas))
+	for _, ib := range rem.InboundDeltas {
+		remInbounds[ib.Tag] = true
+	}
+	restartedNewEpoch := next.InstanceEpoch != "" &&
+		((prev.InstanceEpoch != "" && prev.InstanceEpoch != next.InstanceEpoch) ||
+			(prev.InstanceEpoch == "" && prev.LastVerifiedEpoch != "" && prev.LastVerifiedEpoch != next.InstanceEpoch))
+	reconcilingDegradedNewEpoch := prev.InstanceEpoch == "" && prev.LastVerifiedEpoch != "" && restartedNewEpoch
+
+	keepDegradedEmitted := next.InstanceEpoch == ""
+	mergeMap := func(prevMap, nextMap, prevDeg, nextDeg map[string][2]int64, isRejected func(string) bool) (map[string][2]int64, map[string][2]int64) {
+		if len(nextMap) == 0 {
+			return nil, nil
+		}
+		var out, deg map[string][2]int64
+		for rawK, val := range nextMap {
+			if !isRejected(rawK) {
+				if val[0] != 0 || val[1] != 0 {
+					if out == nil {
+						out = make(map[string][2]int64)
+					}
+					out[rawK] = val
+				}
+				if keepDegradedEmitted {
+					if dv, ok := nextDeg[rawK]; ok && (dv[0] != 0 || dv[1] != 0) {
+						if deg == nil {
+							deg = make(map[string][2]int64)
+						}
+						deg[rawK] = dv
+					}
+				}
+				continue
+			}
+			if restartedNewEpoch && !reconcilingDegradedNewEpoch {
+				continue
+			}
+			pv := prevMap[rawK]
+			dv := prevDeg[rawK]
+			var keptOut, keptDeg [2]int64
+			for dir := 0; dir < 2; dir++ {
+				if val[dir] < pv[dir] {
+					continue
+				}
+				if reconcilingDegradedNewEpoch {
+					keptOut[dir] = dv[dir]
+				} else {
+					keptOut[dir] = pv[dir]
+					if keepDegradedEmitted {
+						keptDeg[dir] = dv[dir]
+					}
+				}
+			}
+			if keptOut[0] != 0 || keptOut[1] != 0 {
+				if out == nil {
+					out = make(map[string][2]int64)
+				}
+				out[rawK] = keptOut
+			}
+			if keepDegradedEmitted && (keptDeg[0] != 0 || keptDeg[1] != 0) {
+				if deg == nil {
+					deg = make(map[string][2]int64)
+				}
+				deg[rawK] = keptDeg
+			}
+		}
+		return out, deg
+	}
+
+	targetKey := func(rawK string) userInboundKey {
+		rawTag, rawEmail := limiter.SplitCompositeEmail(rawK)
+		if rawTag != "" {
+			return userInboundKey{email: rawEmail, inboundTag: rawTag}
+		}
+		if !hasEmptyTag[rawEmail] {
+			if tags := nonEmptyTags[rawEmail]; len(tags) == 1 {
+				for onlyTag := range tags {
+					return userInboundKey{email: rawEmail, inboundTag: onlyTag}
+				}
+			}
+		}
+		return userInboundKey{email: rawEmail, inboundTag: ""}
+	}
+	userReject := func(rawK string) bool {
+		return remUsers[targetKey(rawK)]
+	}
+	inbReject := func(rawK string) bool { return remInbounds[rawK] }
+
+	safeUsers, safeDegUsers := mergeMap(prev.Users, next.Users, prev.DegradedEmittedUsers, next.DegradedEmittedUsers, userReject)
+	safeInbs, safeDegInbs := mergeMap(prev.Inbounds, next.Inbounds, prev.DegradedEmittedInbounds, next.DegradedEmittedInbounds, inbReject)
+	return xray.CounterBaseline{
+		Users:                    safeUsers,
+		Inbounds:                 safeInbs,
+		Outbounds:                next.Outbounds,
+		InstanceEpoch:            next.InstanceEpoch,
+		LastVerifiedEpoch:        next.LastVerifiedEpoch,
+		DegradedEmittedUsers:     safeDegUsers,
+		DegradedEmittedInbounds:  safeDegInbs,
+		DegradedEmittedOutbounds: next.DegradedEmittedOutbounds,
+		UpdatedAt:                next.UpdatedAt,
+	}
 }
 
 // collectAndEnqueueStatsWithClient samples deltas under sampleMu, commits them
-// within the unified TelemetryCheckpoint byte budget, pauses non-destructive
-// sources when the checkpoint is full, and losslessly restores any unaccepted
-// entries back to their in-memory source buffers.
+// incrementally within the unified TelemetryCheckpoint byte budget, keeps only
+// accepted keys in the persisted disk ExternalBaseline, and preserves any
+// unaccepted remainder in the single carryOverReport slot in FIFO order.
 func (a *agentRuntime) collectAndEnqueueStatsWithClient(cli *control.Client) error {
+	a.retryPendingDemotionCleanup(context.Background())
 	return a.collectAndEnqueueStatsMode(cli, false)
 }
 
@@ -738,136 +1141,94 @@ func (a *agentRuntime) collectAndEnqueueStatsMode(cli *control.Client, drainSour
 	sampleDeferrable := drainSources || !cli.CheckpointFull()
 	ss := a.sampleStatsWithOptions(sampleDeferrable)
 
-	// Promote any cached uncommitted external delta into the additive pending pools
-	// when leaving external mode, observing a new external epoch, or force-draining
-	// while external stats are unreadable.
-	if a.pendingUncommittedExt.epoch != "" && (a.xrayCtrl.Mode() != xray.ModeExternal ||
-		(ss.extReadOK && ss.extVerifiedEpoch != "" && ss.extVerifiedEpoch != a.pendingUncommittedExt.epoch) ||
-		(drainSources && !ss.extReadOK)) {
-		if len(a.pendingUncommittedExt.users) > 0 {
-			a.pendingDrainedUsers = mergeAdditiveUserDeltas(a.pendingDrainedUsers, a.pendingUncommittedExt.users)
-		}
-		if len(a.pendingUncommittedExt.inbounds) > 0 {
-			a.pendingInboundDeltas = mergeInboundTrafficDeltas(a.pendingInboundDeltas, a.pendingUncommittedExt.inbounds)
-		}
-		a.pendingUncommittedExt = uncommittedExtSample{}
-	}
+	prevCarry := a.carryOverReport
+	a.carryOverReport = nil
 
-	prevPendingInbound := a.pendingInboundDeltas
-	prevPendingNIC := a.pendingNICDelta
-	prevPendingDrainedUsers := a.pendingDrainedUsers
+	windowReport := mergeCarryAndSample(nil, ss)
+	batch1, batch2 := partitionCarryAndWindow(prevCarry, windowReport)
+	fullCandidate := mergeReportsFIFO(batch1, batch2)
 
-	var windowUsers []protocol.UserTrafficDelta
-	if ss.report != nil {
-		windowUsers = ss.report.UserDeltas
-	}
-	mergedUsers := mergeAdditiveUserDeltas(prevPendingDrainedUsers, windowUsers)
-
-	var mergedInbounds []protocol.InboundTrafficDelta
-	if len(prevPendingInbound) > 0 {
-		mergedInbounds = append([]protocol.InboundTrafficDelta(nil), prevPendingInbound...)
-	}
-	if len(ss.xrayInbounds) > 0 {
-		mergedInbounds = mergeInboundTrafficDeltas(mergedInbounds, ss.xrayInbounds)
-	}
-
-	mergedNIC := protocol.NICDelta{
-		Rx: prevPendingNIC.Rx + ss.rawNIC.Rx,
-		Tx: prevPendingNIC.Tx + ss.rawNIC.Tx,
-	}
-
-	var reportToCommit *protocol.StatsReportPayload
-	if ss.report != nil {
-		candidate := &protocol.StatsReportPayload{
-			WindowStart:   ss.winStart,
-			WindowEnd:     ss.winEnd,
-			UserDeltas:    mergedUsers,
-			InboundDeltas: mergedInbounds,
-			ForwardDeltas: ss.rawForward,
-			NICDelta:      mergedNIC,
-		}
-		if hasStatsContent(candidate) {
-			reportToCommit = candidate
-		}
-	}
-
-	var rawBase json.RawMessage
-	hasBase := false
-	if ss.extReadOK && ss.extPersistedChanged {
-		rawBase = xray.EncodeCounterBaseline(ss.extNextBase)
-		hasBase = true
-	}
-
-	// During normal polling, keep non-destructive emb/ext reads all-or-nothing so
-	// baselines (including unknownEpochStreak) never advance ahead of deferred deltas,
-	// and never push non-destructive xray deltas into destructive buffers.
-	if !drainSources && (ss.extReadOK || ss.embReadOK) && (reportToCommit != nil || hasBase || (ss.extReadOK && ss.extChanged)) {
-		probeReport := reportToCommit
-		probeBase := rawBase
-		probeHasBase := hasBase
-		if probeReport == nil && !probeHasBase && ss.extReadOK && ss.extChanged {
-			// Pure external hold tick (e.g. empty epoch): confirm checkpoint headroom
-			// for a normal commit before advancing unknownEpochStreak.
-			probeReport = &protocol.StatsReportPayload{
-				WindowStart: ss.winStart,
-				WindowEnd:   ss.winEnd,
-				UserDeltas:  []protocol.UserTrafficDelta{{Email: "probe", UpBytes: 1}},
+	readDiskPrev := func() xray.CounterBaseline {
+		var snap xray.CounterBaseline
+		if rawDisk := cli.ExternalBaseline(); len(rawDisk) > 0 {
+			if err := json.Unmarshal(rawDisk, &snap); err != nil {
+				log.Printf("subseek-agent: decode disk external baseline failed: %v", err)
+				return xray.CounterBaseline{}
 			}
-			probeBase = xray.EncodeCounterBaseline(ss.extNextBase)
-			probeHasBase = true
 		}
-		if !cli.CanCommitAll(probeReport, probeBase, probeHasBase) {
-			if len(ss.rawRegUsers) > 0 {
-				a.registry.RestoreTrafficDeltas(ss.rawRegUsers)
-			}
-			a.pendingInboundDeltas = prevPendingInbound
-			a.pendingDrainedUsers = prevPendingDrainedUsers
-			a.pendingNICDelta = mergedNIC
+		return snap
+	}
+	diskPrevSnap := readDiskPrev()
 
-			if ss.extReadOK && ss.extVerifiedEpoch != "" {
-				if len(ss.xrayUsers) > 0 || len(ss.xrayInbounds) > 0 {
-					a.pendingUncommittedExt = uncommittedExtSample{
-						epoch:    ss.extVerifiedEpoch,
-						users:    mergeStatsUserDeltas(nil, ss.xrayUsers, nil),
-						inbounds: append([]protocol.InboundTrafficDelta(nil), ss.xrayInbounds...),
-					}
-				} else {
-					a.pendingUncommittedExt = uncommittedExtSample{}
+	var targetFullBase xray.CounterBaseline
+	hasTargetBase := false
+	if ss.extReadOK {
+		targetFullBase = ss.extNextBase
+		hasTargetBase = true
+	} else if a.xrayCtrl.Mode() == xray.ModeExternal {
+		targetFullBase = a.extBaseline.Snapshot()
+		hasTargetBase = true
+	}
+
+	var buildExtBase1 func(rem *protocol.StatsReportPayload, acceptedAny bool) (bool, json.RawMessage)
+	if hasTargetBase && !diskPrevSnap.SamePersisted(targetFullBase) {
+		buildExtBase1 = func(rem *protocol.StatsReportPayload, acceptedAny bool) (bool, json.RawMessage) {
+			remTotal := mergeReportsFIFO(rem, batch2)
+			safe := buildSafeExternalBaseline(diskPrevSnap, targetFullBase, fullCandidate, remTotal, acceptedAny)
+			if !diskPrevSnap.SamePersisted(safe) {
+				return true, xray.EncodeCounterBaseline(safe)
+			}
+			return false, nil
+		}
+	}
+
+	rem1, err := cli.StageAndCommitStatsWithBaseline(
+		batch1,
+		nil,
+		false,
+		buildExtBase1,
+	)
+
+	finalRem := rem1
+	if rem1 != nil || err != nil || !hasStatsContent(batch2) {
+		a.restoreRemainderLocked(rem1)
+		a.restoreRemainderLocked(batch2)
+		if finalRem == nil && hasStatsContent(batch2) {
+			finalRem = batch2
+		}
+	} else {
+		diskPrevSnap2 := readDiskPrev()
+		var buildExtBase2 func(rem *protocol.StatsReportPayload, acceptedAny bool) (bool, json.RawMessage)
+		if hasTargetBase && !diskPrevSnap2.SamePersisted(targetFullBase) {
+			buildExtBase2 = func(rem *protocol.StatsReportPayload, acceptedAny bool) (bool, json.RawMessage) {
+				safe := buildSafeExternalBaseline(diskPrevSnap2, targetFullBase, batch2, rem, acceptedAny)
+				if !diskPrevSnap2.SamePersisted(safe) {
+					return true, xray.EncodeCounterBaseline(safe)
 				}
+				return false, nil
 			}
-
-			if len(ss.rawForward) > 0 {
-				fwdOnly := &protocol.StatsReportPayload{
-					WindowStart:   ss.winStart,
-					WindowEnd:     ss.winEnd,
-					ForwardDeltas: ss.rawForward,
-				}
-				rem, err := cli.StageAndCommitStatsWithRemainder(fwdOnly, nil, false)
-				a.restoreRemainderLocked(rem)
-				return err
-			}
-			return cli.FlushCheckpoint()
 		}
+		rem2, err2 := cli.StageAndCommitStatsWithBaseline(
+			batch2,
+			nil,
+			false,
+			buildExtBase2,
+		)
+		a.restoreRemainderLocked(rem2)
+		finalRem = rem2
+		err = err2
 	}
 
-	a.pendingInboundDeltas = nil
-	a.pendingDrainedUsers = nil
-	a.pendingNICDelta = protocol.NICDelta{}
-
-	rem, err := cli.StageAndCommitStatsWithRemainder(reportToCommit, rawBase, hasBase)
-	a.restoreRemainderLocked(rem)
-
-	// Advance in-memory baselines when accepted (or when draining immediately before
-	// runtime stop, where unaccepted deltas were saved into additive pending buffers).
-	if drainSources || rem == nil {
-		if ss.extReadOK && (ss.extVerifiedEpoch != "" || ss.extPersistedChanged) {
-			a.pendingUncommittedExt = uncommittedExtSample{}
-		}
-		if ss.extReadOK && ss.extChanged {
+	// Advance in-memory baselines so non-destructive deltas moved into carryOverReport
+	// are never re-read or double-counted on subsequent samples. For pure hold ticks
+	// (extPersistedChanged == false), only advance unknownEpochStreak when no backpressure
+	// remainder occurred.
+	if ss.embReadOK {
+		a.embBaseline.SetBaseline(ss.embNextBase)
+	}
+	if ss.extReadOK && ss.extChanged {
+		if ss.extPersistedChanged || drainSources || finalRem == nil {
 			a.extBaseline.SetBaseline(ss.extNextBase)
-		}
-		if ss.embReadOK {
-			a.embBaseline.SetBaseline(ss.embNextBase)
 		}
 	}
 	return err

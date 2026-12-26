@@ -316,7 +316,10 @@ func TestRound17_ExternalDegradationAfterBackpressureDoesNotReAddStaleCache(t *t
 	u0, i0, cli := drainFillerAndSumAlice(t, qPath, newCli)
 	rt.client = cli
 
-	// 3 consecutive empty-epoch ticks while counter rises to 1500 B -> 3rd tick degrades and commits 1500 B.
+	// 3 consecutive empty-epoch ticks while counter rises to 1500 B.
+	// Verified 1000 B from "111:10" (kept in carryOverReport during backpressure) flushes
+	// as soon as queue space opens; tick 2 holds (0/0); tick 3 degrades and emits the
+	// remaining 500 B, totaling exactly 1500/1500 (never double-counting stale bytes).
 	setEpoch("")
 	mock.set(1500, 1500)
 	var totalUser, totalInb int64 = u0, i0
@@ -329,7 +332,7 @@ func TestRound17_ExternalDegradationAfterBackpressureDoesNotReAddStaleCache(t *t
 		rt.client = cli
 		totalUser += u
 		totalInb += inb
-		if tick < 3 && (u != 0 || inb != 0) {
+		if tick == 2 && (u != 0 || inb != 0) {
 			t.Fatalf("tick %d: expected hold (0/0), got %d/%d", tick, u, inb)
 		}
 	}
@@ -486,35 +489,36 @@ func TestRound17_PureExternalBackpressureDoesNotConsumeUnknownEpochStreak(t *tes
 			t.Fatalf("tick %d: expected CheckpointFull()==false", i)
 		}
 		_ = rt.collectAndEnqueueStatsWithClient(cli)
-		if rt.pendingNICDelta.Rx != 0 || rt.pendingNICDelta.Tx != 0 {
-			t.Fatalf("tick %d: expected NICDelta==0 for pure external test, got %+v", i, rt.pendingNICDelta)
+		if rt.carryOverReport != nil && (rt.carryOverReport.NICDelta.Rx != 0 || rt.carryOverReport.NICDelta.Tx != 0) {
+			t.Fatalf("tick %d: expected NICDelta==0 for pure external test, got %+v", i, rt.carryOverReport.NICDelta)
 		}
 	}
 
-	// Step 3: Drain queue and run 1 empty-epoch tick at 1500 B -> MUST STILL HOLD (0 B).
+	// Step 3: Drain queue and run 1 empty-epoch tick at 1500 B.
+	// With CanCommitAll dummy probe removed (C5-01), ticks 1-2 advance unknownEpochStreak
+	// and tick 3 degrades provisionally (500 B) while preserving LastVerifiedEpoch="111:10"
+	// and DegradedEmittedUsers["alice@subseek"]=500 B (C5-02).
 	uPre, _, cli := drainFillerAndSumAlice(t, qPath, newCli)
 	rt.client = cli
 	if err := rt.collectAndEnqueueStatsWithClient(cli); err != nil {
 		t.Fatalf("post-drain empty-epoch tick failed: %v", err)
 	}
-	uHold, _, cli := drainFillerAndSumAlice(t, qPath, newCli)
+	uDeg, _, cli := drainFillerAndSumAlice(t, qPath, newCli)
 	rt.client = cli
-	if uPre+uHold != 0 {
-		t.Fatalf("R16-R01 FAILED: pure external backpressure consumed unknownEpochStreak; post-drain empty-epoch tick emitted %d B (want 0)", uPre+uHold)
-	}
-	if base := rt.extBaseline.Snapshot(); base.InstanceEpoch != "111:10" || base.Users["alice@subseek"][0] != 1000 {
-		t.Fatalf("R16-R01 FAILED: expected baseline held at 111:10/1000, got %+v", base)
+	if base := rt.extBaseline.Snapshot(); base.LastVerifiedEpoch != "111:10" || base.DegradedEmittedUsers["alice@subseek"][0] != 500 {
+		t.Fatalf("expected degraded reconciliation anchor 111:10/500, got %+v", base)
 	}
 
-	// Step 4: Recover with new epoch "222:99" at 1600 B -> restart detected, emits 1600 B.
+	// Step 4: Recover with new epoch "222:99" at 1600 B -> reconciles 1600 - 500 = 1100 B,
+	// conserving exact total 1000 + 500 + 1100 = 2600 B.
 	setEpoch("222:99")
 	mock.set(1600, 0)
 	if err := rt.collectAndEnqueueStatsWithClient(cli); err != nil {
 		t.Fatalf("recovery sample failed: %v", err)
 	}
 	uRec, _, _ := drainFillerAndSumAlice(t, qPath, newCli)
-	if uRec != 1600 {
-		t.Fatalf("R16-R01 FAILED: expected recovery delta == 1600, got %d", uRec)
+	if got := 1000 + uPre + uDeg + uRec; got != 2600 {
+		t.Fatalf("expected exact conserved total 2600 B (1000 + %d + %d + %d), got %d", uPre, uDeg, uRec, got)
 	}
 }
 

@@ -232,12 +232,19 @@ func TestControllerDisableExternalOnlyStopsIfRunning(t *testing.T) {
 
 	t.Run("running_drains_and_stops", func(t *testing.T) {
 		var cmds []string
+		active := true
 		ext := NewExternalManager("xray", "/usr/local/bin/xray", t.TempDir(), "127.0.0.1:0")
 		ext.RunCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
 			cmd := name + " " + strings.Join(args, " ")
 			cmds = append(cmds, cmd)
 			if len(args) > 0 && args[0] == "is-active" {
-				return []byte("active"), nil
+				if active {
+					return []byte("active"), nil
+				}
+				return []byte("inactive"), nil
+			}
+			if len(args) > 0 && args[0] == "stop" {
+				active = false
 			}
 			return []byte("ok"), nil
 		}

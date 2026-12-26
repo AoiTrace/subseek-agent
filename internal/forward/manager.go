@@ -210,9 +210,14 @@ func (m *Manager) RestoreDeltas(deltas []protocol.ForwardTrafficDelta) {
 func (m *Manager) Disable() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	eng := m.active
+	if m.active == nil {
+		return nil
+	}
+	if err := m.drainActiveLocked(m.active); err != nil {
+		return err
+	}
 	m.active = nil
-	return m.drainActiveLocked(eng)
+	return nil
 }
 
 // Close tears down the active engine (draining relay bytes into carryOverDeltas) and
