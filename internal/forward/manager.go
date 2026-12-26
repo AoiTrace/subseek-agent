@@ -2,6 +2,7 @@ package forward
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"sync"
 
@@ -119,7 +120,19 @@ func (m *Manager) Sync(_ context.Context, req protocol.ForwardSyncPayload) proto
 			continue
 		}
 		if m.active != nil && m.active != eng {
-			_ = m.drainActiveLocked(m.active)
+			if err := m.drainActiveLocked(m.active); err != nil {
+				_ = m.drainActiveLocked(eng)
+				stats := m.active.Status()
+				return protocol.ForwardStatusPayload{
+					OK:           false,
+					Version:      req.Version,
+					ActiveEngine: m.active.Kind(),
+					Engine:       m.active.Kind(),
+					RuleBytes:    aggregateRuleBytes(stats),
+					Rules:        stats,
+					Error:        fmt.Sprintf("cleanup previous %s engine: %v", m.active.Kind(), err),
+				}
+			}
 		}
 		m.active = eng
 		stats := eng.Status()

@@ -542,7 +542,26 @@ func TestRound17_DedicatedSwitchModeResetsConfigVersionAndAppliesSameHashAuthori
 	rt := newAgentRuntime(cfg)
 	defer rt.close()
 
+	var (
+		extMu     sync.Mutex
+		extActive = true
+	)
 	rt.xrayCtrl.External().RunCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		extMu.Lock()
+		defer extMu.Unlock()
+		if name == "systemctl" && len(args) > 0 {
+			switch args[0] {
+			case "is-active":
+				if extActive {
+					return []byte("active\n"), nil
+				}
+				return []byte("inactive\n"), fmt.Errorf("exit status 3")
+			case "stop":
+				extActive = false
+			case "start":
+				extActive = true
+			}
+		}
 		return []byte("ok"), nil
 	}
 

@@ -507,10 +507,26 @@ func TestModeSwitchConfDirMergeAndGeoData(t *testing.T) {
 
 	var cmdMu sync.Mutex
 	var cmds []string
+	extActive := true
 	ext := NewExternalManager("xray", "/usr/local/bin/xray", confDir, "127.0.0.1:0")
 	ext.RunCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		cmdMu.Lock()
 		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		if name == "systemctl" && len(args) > 0 {
+			switch args[0] {
+			case "is-active":
+				active := extActive
+				cmdMu.Unlock()
+				if active {
+					return []byte("active\n"), nil
+				}
+				return []byte("inactive\n"), fmt.Errorf("exit status 3")
+			case "stop":
+				extActive = false
+			case "start":
+				extActive = true
+			}
+		}
 		cmdMu.Unlock()
 		return []byte("ok"), nil
 	}

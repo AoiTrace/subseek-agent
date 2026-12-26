@@ -30,9 +30,10 @@ func TestOpsXrayInstallAndUninstallInvalidateVersionCache(t *testing.T) {
 	defer srv.Close()
 
 	var (
-		mu      sync.Mutex
-		verOut  = "Xray 26.10.21 (Xray, Penetrates Everything.)\n"
-		verErr  error
+		mu        sync.Mutex
+		verOut    = "Xray 26.10.21 (Xray, Penetrates Everything.)\n"
+		verErr    error
+		extActive = true
 	)
 	ext := xray.NewExternalManager("xray", binPath, t.TempDir(), "127.0.0.1:0")
 	ext.RunCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -41,6 +42,21 @@ func TestOpsXrayInstallAndUninstallInvalidateVersionCache(t *testing.T) {
 			out, err := verOut, verErr
 			mu.Unlock()
 			return []byte(out), err
+		}
+		if name == "systemctl" && len(args) > 0 {
+			mu.Lock()
+			defer mu.Unlock()
+			switch args[0] {
+			case "is-active":
+				if extActive {
+					return []byte("active\n"), nil
+				}
+				return []byte("inactive\n"), errors.New("exit status 3")
+			case "stop":
+				extActive = false
+			case "start":
+				extActive = true
+			}
 		}
 		return []byte("ok"), nil
 	}

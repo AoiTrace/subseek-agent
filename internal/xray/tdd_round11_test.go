@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ func TestExternalManagerStartAndStopInvalidateVersionCache(t *testing.T) {
 	ctx := context.Background()
 	var mu sync.Mutex
 	curVer := "Xray 26.10.21 (Xray, Penetrates Everything.)\n"
+	extActive := true
 
 	ext := NewExternalManager("xray", "/usr/local/bin/xray", t.TempDir(), "127.0.0.1:0")
 	ext.RunCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -20,8 +22,23 @@ func TestExternalManagerStartAndStopInvalidateVersionCache(t *testing.T) {
 			mu.Unlock()
 			return []byte(v), nil
 		}
-		if name == "systemctl" && (strings.Join(args, " ") == "stop xray" || strings.Join(args, " ") == "start xray") {
-			return []byte("ok"), nil
+		if name == "systemctl" && len(args) > 0 {
+			joined := strings.Join(args, " ")
+			mu.Lock()
+			defer mu.Unlock()
+			switch joined {
+			case "stop xray":
+				extActive = false
+				return []byte("ok"), nil
+			case "start xray":
+				extActive = true
+				return []byte("ok"), nil
+			case "is-active xray":
+				if extActive {
+					return []byte("active\n"), nil
+				}
+				return []byte("inactive\n"), errors.New("exit status 3")
+			}
 		}
 		return []byte("unexpected"), nil
 	}

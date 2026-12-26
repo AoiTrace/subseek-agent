@@ -230,6 +230,32 @@ func (c *Controller) Disable(ctx context.Context) error {
 	return c.disableLocked(ctx)
 }
 
+func (c *Controller) stopExternalIfNeeded(ctx context.Context, ext *ExternalManager) (bool, error) {
+	if ext == nil {
+		return false, nil
+	}
+	st, stateErr := ext.CheckRunState(ctx)
+	switch st {
+	case ExternalStateStopped:
+		return false, nil
+	case ExternalStateRunning:
+		c.invokeBeforeRuntimeStop()
+		if err := ext.Stop(ctx); err != nil {
+			return false, err
+		}
+		return true, nil
+	default:
+		if ctx != nil && ctx.Err() != nil {
+			return false, stateErr
+		}
+		c.invokeBeforeRuntimeStop()
+		if err := ext.Stop(ctx); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+}
+
 func (c *Controller) disableLocked(ctx context.Context) error {
 	c.mu.Lock()
 	prevMode := c.mode
@@ -239,10 +265,7 @@ func (c *Controller) disableLocked(ctx context.Context) error {
 
 	var stopErr error
 	if prevMode == ModeExternal {
-		if ext != nil && ext.IsRunning(ctx) {
-			c.invokeBeforeRuntimeStop()
-			stopErr = ext.Stop(ctx)
-		}
+		_, stopErr = c.stopExternalIfNeeded(ctx, ext)
 	} else if emb != nil && emb.IsRunning() {
 		c.invokeBeforeRuntimeStop()
 		stopErr = emb.Stop()
@@ -293,10 +316,7 @@ func (c *Controller) ConvergeMode(ctx context.Context, targetMode string) (bool,
 
 	var stopErr error
 	if prevMode == ModeExternal {
-		if ext != nil && ext.IsRunning(ctx) {
-			c.invokeBeforeRuntimeStop()
-			stopErr = ext.Stop(ctx)
-		}
+		_, stopErr = c.stopExternalIfNeeded(ctx, ext)
 	} else if prevMode == ModeEmbedded {
 		if emb != nil && emb.IsRunning() {
 			c.invokeBeforeRuntimeStop()
@@ -457,10 +477,17 @@ func (c *Controller) SwitchMode(ctx context.Context, req wproto.XrayModeSwitchPa
 		}
 
 		stoppedExt := false
-		if prevMode == ModeExternal && ext != nil {
-			c.invokeBeforeRuntimeStop()
-			_ = ext.Stop(ctx)
-			stoppedExt = true
+		if prevMode == ModeExternal {
+			var err error
+			stoppedExt, err = c.stopExternalIfNeeded(ctx, ext)
+			if err != nil {
+				return wproto.XrayModeSwitchResultPayload{
+					OK:           false,
+					ActiveMode:   prevMode,
+					GeoDataReady: geoReady,
+					Error:        err.Error(),
+				}
+			}
 		} else if emb.IsRunning() {
 			c.invokeBeforeRuntimeStop()
 		}

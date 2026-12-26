@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	wproto "github.com/AoiTrace/subseek-agent/internal/protocol"
@@ -20,7 +21,26 @@ func TestRound17_SwitchModeResetsVersionHashAndSetsNeedFullSync(t *testing.T) {
 	ctx := context.Background()
 	confDir := t.TempDir()
 	ext := NewExternalManager("xray", "", confDir, fmt.Sprintf("127.0.0.1:%d", freeTCPPort(t)))
+	var (
+		mu        sync.Mutex
+		extActive = true
+	)
 	ext.RunCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if name == "systemctl" && len(args) > 0 {
+			switch args[0] {
+			case "is-active":
+				if extActive {
+					return []byte("active\n"), nil
+				}
+				return []byte("inactive\n"), fmt.Errorf("exit status 3")
+			case "stop":
+				extActive = false
+			case "start":
+				extActive = true
+			}
+		}
 		return []byte("ok"), nil
 	}
 

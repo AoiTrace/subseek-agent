@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -170,8 +171,50 @@ func (e *ExternalManager) InvalidateVersionCache() {
 	e.mu.Unlock()
 }
 
+// ExternalRunState represents the verified lifecycle state of the external Xray service.
+type ExternalRunState int
+
+const (
+	ExternalStateUnknown ExternalRunState = iota
+	ExternalStateRunning
+	ExternalStateStopped
+)
+
+// CheckRunState queries `systemctl is-active` and distinguishes confirmed stopped
+// ("inactive", "failed", "dead", "not-found") from confirmed running ("active")
+// and unknown/transitional states (timeout, D-Bus error, "activating", "deactivating", etc.).
+func (e *ExternalManager) CheckRunState(ctx context.Context) (ExternalRunState, error) {
+	out, err := e.runner()(ctx, "systemctl", "is-active", e.ServiceName)
+	if ctx != nil && ctx.Err() != nil {
+		if err != nil {
+			return ExternalStateUnknown, err
+		}
+		return ExternalStateUnknown, ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return ExternalStateUnknown, err
+	}
+	state := strings.ToLower(strings.TrimSpace(string(out)))
+	switch state {
+	case "active":
+		if err != nil {
+			return ExternalStateUnknown, fmt.Errorf("systemctl is-active %s returned active with error: %w", e.ServiceName, err)
+		}
+		return ExternalStateRunning, nil
+	case "inactive", "failed", "dead", "not-found":
+		return ExternalStateStopped, nil
+	case "activating", "reloading", "deactivating":
+		return ExternalStateUnknown, fmt.Errorf("external xray %s is in transitional state %q", e.ServiceName, state)
+	default:
+		if err != nil {
+			return ExternalStateUnknown, fmt.Errorf("query external xray %s state failed: %w (%s)", e.ServiceName, err, strings.TrimSpace(string(out)))
+		}
+		return ExternalStateUnknown, fmt.Errorf("query external xray %s returned unknown state %q", e.ServiceName, strings.TrimSpace(string(out)))
+	}
+}
+
 // Stop stops the external Xray systemd service (or falls back to pkill binary name safely).
-// Returns a non-nil error if the process remains active or stop commands fail.
+// Returns a non-nil error if the process remains active, stop cannot be confirmed, or stop commands fail.
 func (e *ExternalManager) Stop(ctx context.Context) error {
 	defer e.InvalidateVersionCache()
 	stopOut, stopErr := e.runner()(ctx, "systemctl", "stop", e.ServiceName)
@@ -180,8 +223,8 @@ func (e *ExternalManager) Stop(ctx context.Context) error {
 	if stopErr != nil && e.BinaryPath != "" {
 		pkillOut, pkillErr = e.runner()(ctx, "pkill", "-x", filepath.Base(e.BinaryPath))
 	}
-	stillRunning := e.IsRunning(ctx)
-	if stillRunning {
+	postState, postErr := e.CheckRunState(ctx)
+	if postState == ExternalStateRunning {
 		if stopErr != nil {
 			if pkillErr != nil {
 				return fmt.Errorf("external xray %s still running after stop (%v: %s) and pkill (%v: %s)",
@@ -191,6 +234,17 @@ func (e *ExternalManager) Stop(ctx context.Context) error {
 				e.ServiceName, stopErr, strings.TrimSpace(string(stopOut)))
 		}
 		return fmt.Errorf("external xray %s still running after systemctl stop", e.ServiceName)
+	}
+	if postState != ExternalStateStopped {
+		if stopErr != nil {
+			if pkillErr != nil {
+				return fmt.Errorf("cannot confirm external xray %s stopped (%v) after stop (%v: %s) and pkill (%v: %s)",
+					e.ServiceName, postErr, stopErr, strings.TrimSpace(string(stopOut)), pkillErr, strings.TrimSpace(string(pkillOut)))
+			}
+			return fmt.Errorf("cannot confirm external xray %s stopped (%v) after stop (%v: %s)",
+				e.ServiceName, postErr, stopErr, strings.TrimSpace(string(stopOut)))
+		}
+		return fmt.Errorf("cannot confirm external xray %s stopped: %w", e.ServiceName, postErr)
 	}
 	if stopErr != nil && (e.BinaryPath == "" || pkillErr != nil) {
 		if pkillErr != nil {
@@ -212,10 +266,10 @@ func (e *ExternalManager) Start(ctx context.Context) error {
 	return nil
 }
 
-// IsRunning checks whether the external Xray service reports active.
+// IsRunning checks whether the external Xray service reports confirmed active.
 func (e *ExternalManager) IsRunning(ctx context.Context) bool {
-	out, err := e.runner()(ctx, "systemctl", "is-active", e.ServiceName)
-	return err == nil && strings.TrimSpace(string(out)) == "active"
+	st, err := e.CheckRunState(ctx)
+	return err == nil && st == ExternalStateRunning
 }
 
 const (
