@@ -13,6 +13,7 @@ ACTION="install"
 VERSION="latest"
 MASTER_URL=""
 AGENT_DOMAIN=""
+BACKUP_MASTER_URLS=""
 TOKEN=""
 SECRET=""
 ROLE="full"
@@ -26,9 +27,10 @@ Usage: install.sh [install|upgrade|uninstall|status] [options]
 
 Options:
   --version <ver>        Release tag (default: latest)
-  --master-url <url>     Master panel URL
-  --agent-domain <host>  Dedicated agent domain (optional)
-  --token <token>        Agent token
+  --master-url <url>           Master panel URL
+  --agent-domain <host>        Dedicated agent domain (optional)
+  --backup-master-urls <csv>   Comma-separated backup master URLs (optional)
+  --token <token>              Agent token
   --secret <secret>      Agent HMAC secret
   --server-id <id>       Optional server ID
   --role <role>          full | monitor_only | lite_landing (default: full)
@@ -170,6 +172,26 @@ write_config_if_requested() {
     if [[ -n "${AGENT_DOMAIN}" ]]; then
       printf 'agent_domain: %s\n' "$(yaml_escape "${AGENT_DOMAIN}")"
     fi
+    if [[ -n "${BACKUP_MASTER_URLS}" ]]; then
+      local IFS=','
+      local -a raw_backups=()
+      read -r -a raw_backups <<< "${BACKUP_MASTER_URLS}"
+      local -a clean_backups=()
+      local item
+      for item in "${raw_backups[@]}"; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        if [[ -n "${item}" ]]; then
+          clean_backups+=("${item}")
+        fi
+      done
+      if [[ "${#clean_backups[@]}" -gt 0 ]]; then
+        printf 'backup_master_urls:\n'
+        for item in "${clean_backups[@]}"; do
+          printf '  - %s\n' "$(yaml_escape "${item}")"
+        done
+      fi
+    fi
     printf 'xray_mode: %s\n' "$(yaml_escape "${XRAY_MODE}")"
     printf 'geodata_dir: %s\n' "$(yaml_escape "${DATA_DIR}/geodata")"
     printf 'state_file: %s\n' "$(yaml_escape "${DATA_DIR}/state.json")"
@@ -223,6 +245,7 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION="${2:-}"; shift 2 ;;
     --master-url) MASTER_URL="${2:-}"; shift 2 ;;
     --agent-domain) AGENT_DOMAIN="${2:-}"; shift 2 ;;
+    --backup-master-urls) BACKUP_MASTER_URLS="${2:-}"; shift 2 ;;
     --token) TOKEN="${2:-}"; shift 2 ;;
     --secret) SECRET="${2:-}"; shift 2 ;;
     --server-id) SERVER_ID="${2:-}"; shift 2 ;;

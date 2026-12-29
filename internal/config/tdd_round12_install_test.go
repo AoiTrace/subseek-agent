@@ -198,3 +198,101 @@ fi
 		})
 	}
 }
+
+func TestInstallScriptSupportsBackupMasterURLsAndAgentDomain(t *testing.T) {
+	stdout, stderr, err := runInstallScript(t, nil, "--help")
+	if err != nil {
+		t.Fatalf("install.sh --help failed: %v (stderr=%q)", err, stderr)
+	}
+	if !strings.Contains(stdout, "--backup-master-urls") {
+		t.Fatalf("help output missing --backup-master-urls; got:\n%s", stdout)
+	}
+
+	tmp := t.TempDir()
+	fakeBin := filepath.Join(tmp, "fakebin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeBin, "id"), []byte("#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"-u\" ]]; then echo 0; else exec /usr/bin/id \"$@\"; fi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubAgent := filepath.Join(fakeBin, "stub-agent")
+	if err := os.WriteFile(stubAgent, []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	curlScript := `#!/usr/bin/env bash
+set -euo pipefail
+url=""
+out=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+if [[ "${url}" == */checksums.txt ]]; then
+  sum="$(sha256sum "` + stubAgent + `" | awk '{print $1}')"
+  asset="subseek-agent-$(uname -s | tr '[:upper:]' '[:lower:]')-$(case "$(uname -m)" in x86_64|amd64) echo amd64;; aarch64|arm64) echo arm64;; esac)"
+  printf '%s  %s\n' "${sum}" "${asset}" > "${out}"
+else
+  cp "` + stubAgent + `" "${out}"
+fi
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "curl"), []byte(curlScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeBin, "systemctl"), []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgDir := filepath.Join(tmp, "etc", "subseek-agent")
+	dataDir := filepath.Join(tmp, "var", "lib", "subseek-agent")
+	binPath := filepath.Join(tmp, "usr", "local", "bin", "subseek-agent")
+	unitPath := filepath.Join(tmp, "etc", "systemd", "system", "subseek-agent.service")
+	if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"PATH=" + fakeBin + ":" + os.Getenv("PATH"),
+		"SUBSEEK_AGENT_BIN_PATH=" + binPath,
+		"SUBSEEK_AGENT_CFG_DIR=" + cfgDir,
+		"SUBSEEK_AGENT_DATA_DIR=" + dataDir,
+		"SUBSEEK_AGENT_UNIT_PATH=" + unitPath,
+	}
+	args := []string{
+		"install",
+		"--master-url", "https://mmw.ooo.vg",
+		"--agent-domain", "agent.ooo.vg",
+		"--backup-master-urls", "https://b1.ooo.vg, https://b2.ooo.vg ,",
+		"--server-id", "7",
+		"--token", "tok",
+		"--secret", "sec",
+		"--role", protocol.RoleFull,
+		"--mode", "ws",
+		"--xray-mode", "embedded",
+	}
+
+	out, errOut, err := runInstallScript(t, env, args...)
+	if err != nil {
+		t.Fatalf("install.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+	}
+
+	cfg, err := Load(filepath.Join(cfgDir, "agent.yaml"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if cfg.MasterURL != "https://mmw.ooo.vg" || cfg.AgentDomain != "agent.ooo.vg" || cfg.ServerID != 7 {
+		t.Fatalf("unexpected core fields: master=%q domain=%q id=%d", cfg.MasterURL, cfg.AgentDomain, cfg.ServerID)
+	}
+	if len(cfg.BackupMasterURLs) != 2 || cfg.BackupMasterURLs[0] != "https://b1.ooo.vg" || cfg.BackupMasterURLs[1] != "https://b2.ooo.vg" {
+		t.Fatalf("unexpected backup_master_urls: %#v", cfg.BackupMasterURLs)
+	}
+}
